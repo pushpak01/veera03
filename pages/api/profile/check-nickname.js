@@ -1,72 +1,55 @@
-// pages/api/profile/check-nickname.js
-
+// pages/api/profile/check-nickname.js - UPDATED
 import { ethers } from "ethers";
-import UserProfileABI from "../../../artifacts/contracts/UserProfile.sol/UserProfile.json";
-
-// ✔ MUST use Sonic chain RPC — NOT bundler RPC
-const CHAIN_RPC = process.env.NEXT_PUBLIC_SONIC_CHAIN_RPC;
-const PROFILE_CONTRACT = process.env.NEXT_PUBLIC_USER_PROFILE_ADDRESS;
-
-if (!CHAIN_RPC) console.error("❌ Missing NEXT_PUBLIC_SONIC_CHAIN_RPC in .env");
-if (!PROFILE_CONTRACT) console.error("❌ Missing NEXT_PUBLIC_USER_PROFILE_ADDRESS in .env");
-
-// Initialize provider for read-only operations
-const provider = new ethers.JsonRpcProvider(CHAIN_RPC);
+import { sonicERC4337 } from "../../../utils/sonic/erc4337";
 
 export default async function handler(req, res) {
-  try {
-    if (req.method !== "POST") {
-      return res.status(405).json({ error: "Method not allowed" });
-    }
+  if (req.method !== "POST") {
+    return res.status(405).json({ error: "Method not allowed" });
+  }
 
-    const { nickname, currentAddress } = req.body;
+  try {
+    const { nickname, walletAddress } = req.body;
 
     if (!nickname || nickname.length < 3) {
-      return res.status(400).json({ error: "Nickname is required" });
+      return res.status(400).json({ error: "Nickname must be at least 3 characters" });
     }
 
-    // Load Contract
-    const contract = new ethers.Contract(
-      PROFILE_CONTRACT,
-      UserProfileABI.abi,
-      provider
-    );
+    console.log(`🔍 Checking nickname: "${nickname}"`);
 
-    // Query blockchain: nicknameToAddress(nickname)
-    let owner = await contract.nicknameToAddress(nickname);
+    // Check nickname availability
+    const availability = await sonicERC4337.checkNicknameAvailability(nickname);
 
-    // Normalize address
-    if (typeof owner === "string") owner = owner.toLowerCase();
-
-    const isZero = !owner || owner === ethers.ZeroAddress.toLowerCase();
-    const requester = currentAddress?.toLowerCase() || null;
-
-    // CASE 1: Nickname not used → Available
-    if (isZero) {
+    if (!availability.available) {
       return res.status(200).json({
-        available: true,
-        ownedByYou: false,
+        available: false,
+        reason: availability.reason,
+        message: "Nickname is not available"
       });
     }
 
-    // CASE 2: Nickname is already used by the same user → Allowed
-    if (requester && owner === requester) {
-      return res.status(200).json({
-        available: true,
-        ownedByYou: true,
-      });
+    // If wallet address provided, check if they already own it
+    if (walletAddress) {
+      const ownsNickname = await sonicERC4337.isNicknameOwnedByUser(nickname, walletAddress);
+      if (ownsNickname) {
+        return res.status(200).json({
+          available: true,
+          ownedByYou: true,
+          message: "You already own this nickname"
+        });
+      }
     }
 
-    // CASE 3: Taken by another user → Not available
+    // Nickname is available
     return res.status(200).json({
-      available: false,
+      available: true,
       ownedByYou: false,
+      message: "Nickname is available"
     });
 
-  } catch (err) {
-    console.error("❌ /api/profile/check-nickname error:", err);
+  } catch (error) {
+    console.error("Nickname check error:", error);
     return res.status(500).json({
-      error: err.message || "Server error",
+      error: error.message || "Server error",
     });
   }
 }

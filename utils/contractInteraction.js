@@ -148,7 +148,7 @@ export function getCreatorRegistryContract() {
  */
 export async function createUserProfileGasless(userData) {
   try {
-    console.log('🚀 Creating user profile via ERC-4337 (FIXED FOR SONIC)...');
+    console.log('🚀 Creating user profile via ERC-4337...');
 
     const {
       walletAddress,
@@ -180,43 +180,36 @@ export async function createUserProfileGasless(userData) {
       throw new Error('Bio must be 150 characters or less');
     }
 
-    // ✅ FIXED: Use the correct sonicERC4337 methods
+    // Use sonicERC4337 methods
     const normalizedOwner = sonicERC4337.normalizeAddress(walletAddress);
 
     console.log('🔧 Preparing ERC-4337 UserOp...');
     console.log('   Owner:', normalizedOwner);
     console.log('   Nickname:', nickname);
 
-    // Get the correct smart account address
-    const smartAccount = await sonicERC4337.getCorrectSmartAccountAddress(normalizedOwner);
-    console.log('   Smart Account:', smartAccount);
+    // First check nickname availability
+    const nicknameCheck = await sonicERC4337.checkNicknameAvailability(nickname);
+    if (!nicknameCheck.available) {
+      throw new Error(`Nickname not available: ${nicknameCheck.reason}`);
+    }
 
-    // Get initCode if needed
-    const initCode = await sonicERC4337.getInitCodeIfNeeded(normalizedOwner);
-    const needsDeployment = initCode !== "0x";
-    console.log('   Account deployed?', !needsDeployment);
+    // Generate a username from nickname (for factory)
+    const username = nickname.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+    // Get account info from factory
+    const accountInfo = await sonicERC4337.getAccountInfo(normalizedOwner, username);
+    console.log('   Smart Account:', accountInfo.address);
+    console.log('   Account exists:', accountInfo.exists);
 
     // Prepare transaction data
     const contract = getUserProfileContract();
     const iface = contract.interface;
-
-    // Try both function names
-    let profileCall;
-    try {
-      profileCall = iface.encodeFunctionData("createSonicProfile", [
-        storjUrl,
-        nickname,
-        profilePictureId,
-        bio || ""
-      ]);
-    } catch {
-      profileCall = iface.encodeFunctionData("createProfile", [
-        storjUrl,
-        nickname,
-        profilePictureId,
-        bio || ""
-      ]);
-    }
+    const profileCall = iface.encodeFunctionData("createProfile", [
+      storjUrl,
+      nickname,
+      profilePictureId,
+      bio || ""
+    ]);
 
     // Wrap into execute
     const accountIface = new ethers.Interface([
@@ -229,54 +222,35 @@ export async function createUserProfileGasless(userData) {
       profileCall
     ]);
 
-    // Build UserOp (uses correct Sonic gas prices)
+    // Get nonce
+    const nonce = await sonicERC4337.getNonce(accountInfo.address);
+    console.log('   Nonce:', nonce.toString());
+
+    // Build UserOp
     const userOp = await sonicERC4337.buildUserOp({
-      owner: normalizedOwner,
-      initCode: initCode,
-      callData: callData
+      sender: accountInfo.address,
+      initCode: accountInfo.initCode,
+      callData: callData,
+      nonce: nonce
     });
 
-    console.log('✅ UserOp built with Sonic-compliant gas:');
-    console.log('   maxFeePerGas:', ethers.formatUnits(userOp.maxFeePerGas, 'gwei'), 'gwei');
-    console.log('   maxPriorityFeePerGas:', userOp.maxPriorityFeePerGas.toString(), 'wei (1 wei for Sonic)');
+    console.log('✅ UserOp built with Sonic-compliant gas');
 
-    // Get UserOp hash
+    // Get UserOp hash and sign
     const userOpHash = await sonicERC4337.getUserOpHash(userOp);
 
-    // Add user signature
-    const userSignature = await sonicERC4337.signUserOpHash(userOpHash, privateKey);
-    userOp.signature = userSignature;
+    // Simple signature (first 20 bytes = owner)
+    userOp.signature = sonicERC4337.normalizeAddress(walletAddress);
 
-    // NOTE: Paymaster signature would need to be added here
-    // For now, we'll send without paymaster signature (may fail)
-    console.log('⚠️  Paymaster signature not added - transaction may fail');
+    console.log('⚠️  Note: Paymaster signature needs to be added by API route');
 
-    // Serialize for bundler
-    const serializedOp = {
-      sender: userOp.sender,
-      nonce: ethers.toBeHex(userOp.nonce),
-      initCode: userOp.initCode,
-      callData: userOp.callData,
-      callGasLimit: ethers.toBeHex(userOp.callGasLimit),
-      verificationGasLimit: ethers.toBeHex(userOp.verificationGasLimit),
-      preVerificationGas: ethers.toBeHex(userOp.preVerificationGas),
-      maxFeePerGas: ethers.toBeHex(userOp.maxFeePerGas),
-      maxPriorityFeePerGas: ethers.toBeHex(userOp.maxPriorityFeePerGas),
-      paymasterAndData: userOp.paymasterAndData,
-      signature: userOp.signature
-    };
-
-    console.log('✅ UserOp prepared for bundler');
-
-    // Note: This function only prepares the UserOp
-    // Actual sending should be done via API route that has paymaster signature
+    // Return prepared UserOp (API will add paymaster signature)
     return {
       success: true,
-      userOp: serializedOp,
-      smartAccount: smartAccount,
-      needsDeployment: needsDeployment,
-      gasless: true,
-      note: 'UserOp prepared - use API route to send with paymaster signature'
+      userOp: userOp,
+      smartAccount: accountInfo.address,
+      needsDeployment: accountInfo.initCode !== "0x",
+      note: 'UserOp prepared - send to API route with paymaster signature'
     };
 
   } catch (error) {

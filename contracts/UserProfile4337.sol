@@ -3,14 +3,20 @@ pragma solidity ^0.8.28;
 
 import "@account-abstraction/contracts/interfaces/IEntryPoint.sol";
 import "@account-abstraction/contracts/interfaces/PackedUserOperation.sol";
+import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 
 /**
- * @title UserProfile4337 - 4337 Smart Wallet with Profile Data (v0.8)
- * @dev Compatible with EntryPoint 0x4337084D9E255Ff0702461CF8895CE9E3b5Ff108
+ * @title UserProfile4337 - Secure Smart Wallet with ECDSA Signatures
  */
 contract UserProfile4337 {
-    // ============ 4337 CORE ============
+    // ============ LIBRARIES ============
+    using ECDSA for bytes32;
+
+    // ============ IMMUTABLES ============
     IEntryPoint private immutable _entryPoint;
+    address public immutable nicknameRegistry;
+
+    // ============ STATE ============
     address public owner;
 
     // ============ PROFILE DATA ============
@@ -25,58 +31,78 @@ contract UserProfile4337 {
 
     // ============ EVENTS ============
     event ProfileUpdated(string nickname, uint256 pictureId, uint256 timestamp);
-    event NicknameChanged(string oldNickname, string newNickname);
-    event BioChanged(string newBio);
+    event NicknameUpdated(string oldNickname, string newNickname);
+    event OwnerUpdated(address indexed oldOwner, address indexed newOwner);
+    event ValidatedUserOp(bytes32 userOpHash, address signer);
 
-    // ============ CONSTRUCTOR ============
-    constructor(IEntryPoint entryPoint_, address owner_) {
-        _entryPoint = entryPoint_;
-        owner = owner_;
+    // ============ MODIFIERS ============
+    modifier onlyOwner() {
+        require(msg.sender == owner, "Not owner");
+        _;
     }
 
-    // ============ 4337 REQUIRED FUNCTIONS ============
+    modifier onlySelf() {
+        require(msg.sender == address(this), "Not self");
+        _;
+    }
 
-    /**
-     * @dev Validate a PackedUserOperation (v0.8 EntryPoint)
-     */
+    modifier onlyEntryPoint() {
+        require(msg.sender == address(_entryPoint), "Only EntryPoint");
+        _;
+    }
+
+    // ============ CONSTRUCTOR ============
+    constructor(IEntryPoint entryPoint_, address owner_, address registry_) {
+        _entryPoint = entryPoint_;
+        owner = owner_;
+        nicknameRegistry = registry_;
+    }
+
+    // ============ 4337 CORE FUNCTIONS ============
+
     function validateUserOp(
         PackedUserOperation calldata userOp,
         bytes32 userOpHash,
         uint256 missingAccountFunds
-    ) external returns (uint256 validationData) {
-        require(msg.sender == address(_entryPoint), "Only EntryPoint");
+    ) external onlyEntryPoint returns (uint256 validationData) {
         require(userOp.sender == address(this), "Not this account");
 
-        // Simple signature check for v0.8: first 20 bytes = owner
-        bytes calldata signature = userOp.signature;
-        require(signature.length >= 20, "Signature too short");
-        address recovered = address(bytes20(signature[0:20]));
-        require(recovered == owner, "Invalid signature");
+        // Verify nonce (prevent replay attacks)
+        uint256 currentNonce = _entryPoint.getNonce(address(this), 0);
+        require(userOp.nonce == currentNonce, "Invalid nonce");
 
-        // Pay gas if needed
+        // IMPORTANT: In Solidity, we need to hash the message with Ethereum prefix
+        // The message should be: "\x19Ethereum Signed Message:\n32" + userOpHash
+        bytes32 ethSignedMessageHash = keccak256(
+            abi.encodePacked("\x19Ethereum Signed Message:\n32", userOpHash)
+        );
+
+        // Recover signer from signature
+        address signer = ethSignedMessageHash.recover(userOp.signature);
+
+        require(signer == owner, "Invalid signature");
+
+        emit ValidatedUserOp(userOpHash, signer);
+
+        // Pay for gas if needed
         if (missingAccountFunds > 0) {
             (bool success,) = payable(msg.sender).call{value: missingAccountFunds}("");
             require(success, "Failed to pay missing funds");
         }
 
-        return 0; // Validation successful
+        return 0; // No validation window restrictions
     }
 
-    /**
-     * @dev Execute a transaction (4337 required)
-     */
-    function execute(address dest, uint256 value, bytes calldata func) external {
-        require(msg.sender == owner, "Not owner");
+    function execute(address dest, uint256 value, bytes calldata func) external onlyOwner {
         _call(dest, value, func);
     }
 
-    /**
-     * @dev Execute batch transactions
-     */
-    function executeBatch(address[] calldata dest, uint256[] calldata value, bytes[] calldata func) external {
-        require(msg.sender == owner, "Not owner");
-        require(dest.length == value.length && dest.length == func.length, "Array length mismatch");
-
+    function executeBatch(
+        address[] calldata dest,
+        uint256[] calldata value,
+        bytes[] calldata func
+    ) external onlyOwner {
+        require(dest.length == value.length && dest.length == func.length, "Length mismatch");
         for (uint256 i = 0; i < dest.length; i++) {
             _call(dest[i], value[i], func[i]);
         }
@@ -84,74 +110,80 @@ contract UserProfile4337 {
 
     // ============ PROFILE FUNCTIONS ============
 
-    /**
-     * @dev Set full profile (owner only)
-     */
     function setProfile(
         string memory nickname,
         string memory bio,
         string memory storjUrl,
         uint256 pictureId
-    ) external {
-        require(msg.sender == owner, "Not owner");
-
-        string memory oldNickname = profile.nickname;
-        if (bytes(oldNickname).length > 0 &&
-            keccak256(bytes(oldNickname)) != keccak256(bytes(nickname))) {
-            emit NicknameChanged(oldNickname, nickname);
+    ) external onlyOwner {
+        // Update nickname via registry
+        if (bytes(nickname).length > 0) {
+            _updateNickname(nickname);
         }
 
-        profile = Profile({
-            nickname: nickname,
-            bio: bio,
-            storjUrl: storjUrl,
-            pictureId: pictureId,
-            updatedAt: block.timestamp
-        });
+        // Update other fields
+        profile.bio = bio;
+        profile.storjUrl = storjUrl;
+        profile.pictureId = pictureId;
+        profile.updatedAt = block.timestamp;
 
         emit ProfileUpdated(nickname, pictureId, block.timestamp);
     }
 
-    /**
-     * @dev Update nickname (owner only)
-     */
-    function setNickname(string memory nickname) external {
-        require(msg.sender == owner, "Not owner");
-        string memory oldNickname = profile.nickname;
-        profile.nickname = nickname;
+    function setNickname(string memory nickname) external onlyOwner {
+        _updateNickname(nickname);
         profile.updatedAt = block.timestamp;
-        emit NicknameChanged(oldNickname, nickname);
         emit ProfileUpdated(nickname, profile.pictureId, block.timestamp);
     }
 
-    /**
-     * @dev Update bio (owner only)
-     */
-    function setBio(string memory bio) external {
-        require(msg.sender == owner, "Not owner");
+    function setBio(string memory bio) external onlyOwner {
         profile.bio = bio;
         profile.updatedAt = block.timestamp;
-        emit BioChanged(bio);
+        emit ProfileUpdated(profile.nickname, profile.pictureId, block.timestamp);
     }
 
-    /**
-     * @dev Update Storj URL (owner only)
-     */
-    function setStorjUrl(string memory storjUrl) external {
-        require(msg.sender == owner, "Not owner");
+    function setStorjUrl(string memory storjUrl) external onlyOwner {
         profile.storjUrl = storjUrl;
         profile.updatedAt = block.timestamp;
     }
 
-    /**
-     * @dev Update profile picture (owner only)
-     */
-    function setProfilePicture(uint256 pictureId) external {
-        require(msg.sender == owner, "Not owner");
+    function setProfilePicture(uint256 pictureId) external onlyOwner {
         require(pictureId >= 1 && pictureId <= 5, "Invalid picture ID");
         profile.pictureId = pictureId;
         profile.updatedAt = block.timestamp;
         emit ProfileUpdated(profile.nickname, pictureId, block.timestamp);
+    }
+
+    /**
+     * @dev Internal: Update nickname through registry
+     */
+    function _updateNickname(string memory nickname) internal {
+        string memory oldNickname = profile.nickname;
+
+        // Call registry to update
+        bytes memory data = abi.encodeWithSignature(
+            "updateNickname(address,string)",
+            address(this),
+            nickname
+        );
+        _call(nicknameRegistry, 0, data);
+
+        // Update local storage
+        profile.nickname = nickname;
+
+        // Emit event
+        if (bytes(oldNickname).length > 0) {
+            emit NicknameUpdated(oldNickname, nickname);
+        }
+    }
+
+    // ============ ADMIN FUNCTIONS ============
+
+    function transferOwnership(address newOwner) external onlyOwner {
+        require(newOwner != address(0), "Invalid new owner");
+        address oldOwner = owner;
+        owner = newOwner;
+        emit OwnerUpdated(oldOwner, newOwner);
     }
 
     // ============ INTERNAL ============
@@ -165,29 +197,19 @@ contract UserProfile4337 {
         }
     }
 
-    // ============ UTILITY ============
+    // ============ VIEW FUNCTIONS ============
 
-    /**
-     * @dev Get entry point address
-     */
     function entryPoint() public view returns (IEntryPoint) {
         return _entryPoint;
     }
 
-    /**
-     * @dev Check if profile exists
-     */
     function hasProfile() public view returns (bool) {
         return bytes(profile.nickname).length > 0;
     }
 
-    /**
-     * @dev Validate nickname (public helper)
-     */
     function isValidNickname(string memory nickname) public pure returns (bool) {
         bytes memory b = bytes(nickname);
         if (b.length < 3 || b.length > 20) return false;
-
         for (uint256 i = 0; i < b.length; i++) {
             bytes1 char = b[i];
             if (!(
@@ -204,16 +226,15 @@ contract UserProfile4337 {
         return true;
     }
 
-    /**
-     * @dev Receive ETH
-     */
+    // ============ UTILITY ============
+
     receive() external payable {}
 
-    /**
-     * @dev Withdraw ETH (owner only)
-     */
-    function withdraw(uint256 amount) external {
-        require(msg.sender == owner, "Not owner");
+    function withdraw(uint256 amount) external onlyOwner {
         payable(owner).transfer(amount);
+    }
+
+    function withdrawAll() external onlyOwner {
+        payable(owner).transfer(address(this).balance);
     }
 }

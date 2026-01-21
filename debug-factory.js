@@ -1,28 +1,34 @@
+const ethers = require('ethers');
 
-const { ethers } = require('ethers');
+// Your parameters from logs
+const factoryAddress = '0xecf06ae3cbe6bff2e64450c626ddbbff03c409da';
+const ownerAddress = '0xcbf72286724d064f7885e1b65f3c08e421d0787a';
+const nickname = 'ewrvscsc';
 
-async function main() {
-  console.log('🔍 DEBUGGING FACTORY\n');
+// Encode the factory call
+const factoryInterface = new ethers.Interface([
+    'function createAccount(address owner, string memory nickname) returns (address)'
+]);
 
-  const provider = new ethers.JsonRpcProvider('https://rpc.testnet.soniclabs.com');
-  const factoryAddress = '0x03a506777ec4e971e75bc1ea8fe83f1ba78db904';
-  const owner = '0xda2886e7dc8b07d384256dee1ab9502fdbb74045';
-  const salt = 1760004643082512822n;
+const factoryCallData = factoryInterface.encodeFunctionData(
+    'createAccount',
+    [ownerAddress, nickname]
+);
 
-  const factoryABI = [
-    'function getAddress(address owner, uint256 salt) view returns (address)'
-  ];
+console.log('Factory call data:', factoryCallData);
+// Should start with 0x6e415a7e
 
-  const factory = new ethers.Contract(factoryAddress, factoryABI, provider);
+// Test the factory call directly
+const provider = new ethers.JsonRpcProvider('https://rpc.testnet.soniclabs.com');
+const factory = new ethers.Contract(factoryAddress, factoryInterface, provider);
 
-  try {
-    const predicted = await factory.getAddress(owner, salt);
-    console.log(`✅ Predicted address: ${predicted}`);
-    console.log(`📊 Expected: 0x89c901c123df5e5ea55658bc3eb51f657691188e`);
-    console.log(`✅ Match? ${predicted.toLowerCase() === '0x89c901c123df5e5ea55658bc3eb51f657691188e'.toLowerCase()}`);
-  } catch (e) {
-    console.log(`❌ Error: ${e.message}`);
-  }
+try {
+    const predictedAddress = await factory.createAccount.staticCall(
+        ownerAddress,
+        nickname,
+        { gasLimit: 5000000 }
+    );
+    console.log('Predicted address:', predictedAddress);
+} catch (error) {
+    console.error('Factory call failed:', error);
 }
-
-main().catch(console.error);

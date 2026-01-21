@@ -1,44 +1,40 @@
-// scripts/test-gasless-frontend.js
-const axios = require('axios');
+// increase-spending-limit.js
+const { ethers } = require('ethers');
+require('dotenv').config();
 
-async function testGaslessProfile() {
-  console.log("🧪 Testing Gasless Profile Creation\n");
+async function main() {
+    const provider = new ethers.JsonRpcProvider(process.env.SONIC_RPC_URL);
+    const wallet = new ethers.Wallet(process.env.DEPLOYER_PRIVATE_KEY, provider);
 
-  const API_URL = "http://localhost:3000/api/profile/create-gasless";
+    const PAYMASTER_ADDRESS = "0xF3f5e8c291f6bA20301913468ab38f61F619aa7E";
+    const ACCOUNT = "0xe677b342212ae509139e5a5c1d55ac567761702f";
 
-  const testData = {
-    username: "testuser" + Date.now(),
-    password: "testpassword123",
-    storjUrl: "https://storj.io/user/test",
-    nickname: "Sonic Tester",
-    bio: "Testing gasless profiles on Sonic",
-    profilePictureId: 3
-  };
+    const paymaster = new ethers.Contract(
+        PAYMASTER_ADDRESS,
+        [
+            "function setSpendingLimit(address account, uint256 limit) external",
+            "function getRemainingSpending(address account) external view returns (uint256)"
+        ],
+        wallet
+    );
 
-  console.log("📤 Sending request to:", API_URL);
-  console.log("📝 Data:", testData);
+    console.log('💰 Current spending limit:');
+    const current = await paymaster.getRemainingSpending(ACCOUNT);
+    console.log(`   ${ethers.formatEther(current)} ETH`);
 
-  try {
-    const response = await axios.post(API_URL, testData, {
-      headers: { 'Content-Type': 'application/json' },
-      timeout: 30000
-    });
+    // Set new limit (10 ETH)
+    const newLimit = ethers.parseEther('10');
+    console.log(`\n🚀 Setting new spending limit to ${ethers.formatEther(newLimit)} ETH...`);
 
-    console.log("\n✅ Response:", JSON.stringify(response.data, null, 2));
+    const tx = await paymaster.setSpendingLimit(ACCOUNT, newLimit);
+    console.log(`📝 Transaction: ${tx.hash}`);
+    await tx.wait();
 
-    if (response.data.success) {
-      console.log("\n🎉 Success! Gasless profile created!");
-      console.log(`Smart Account: ${response.data.smartAccount}`);
-      console.log(`UserOp Hash: ${response.data.userOpHash}`);
+    console.log('✅ Spending limit increased!');
 
-      if (response.data.transactionHash) {
-        console.log(`Transaction: https://testnet.sonicscan.org/tx/${response.data.transactionHash}`);
-      }
-    }
-
-  } catch (error) {
-    console.error("\n❌ Error:", error.response?.data || error.message);
-  }
+    // Verify
+    const updated = await paymaster.getRemainingSpending(ACCOUNT);
+    console.log(`\n✅ New limit: ${ethers.formatEther(updated)} ETH`);
 }
 
-testGaslessProfile();
+main().catch(console.error);

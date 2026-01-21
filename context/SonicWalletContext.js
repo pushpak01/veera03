@@ -41,7 +41,7 @@ export function SonicWalletProvider({ children }) {
           hasPassword: session.hasPassword
         });
 
-        await refreshSmartAccountAndProfile(session.address);
+        await refreshSmartAccountAndProfile(session.address, session.username);
       }
       setIsLoading(false);
     })();
@@ -96,7 +96,7 @@ export function SonicWalletProvider({ children }) {
         hasPassword: true
       });
 
-      await refreshSmartAccountAndProfile(result.address);
+      await refreshSmartAccountAndProfile(result.address, username);
 
       return { success: true };
     } catch (err) {
@@ -109,46 +109,57 @@ export function SonicWalletProvider({ children }) {
   /* ---------------------------------------------------------
      REFRESH SMART ACCOUNT + PROFILE INFO
   --------------------------------------------------------- */
-  const refreshSmartAccountAndProfile = async (ownerAddress) => {
-    if (!ownerAddress) return;
+  const refreshSmartAccountAndProfile = async (ownerAddress, username) => {
+    if (!ownerAddress || !username) return;
 
-    // FIXED: Removed the salt calculation - use the existing function
-    const predictedSA = await sonicERC4337.getCorrectSmartAccountAddress(
-      ownerAddress  // Only pass ONE parameter
-    );
+    try {
+      // Use getAccountInfo which requires both ownerAddress AND username
+      const accountInfo = await sonicERC4337.getAccountInfo(ownerAddress, username);
+      const predictedSA = accountInfo.address;
+      setSmartAccount(predictedSA);
 
-    setSmartAccount(predictedSA);
+      // Check profile onchain
+      const resp = await fetch("/api/profile/check", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ walletAddress: predictedSA })
+      });
 
-    // Check profile onchain
-    const resp = await fetch("/api/profile/check", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ walletAddress: predictedSA })
-    });
-
-    const json = await resp.json();
-    setHasProfile(json.exists);
+      const json = await resp.json();
+      setHasProfile(json.exists);
+    } catch (error) {
+      console.error("Error refreshing smart account:", error);
+      setSmartAccount(null);
+      setHasProfile(false);
+    }
   };
 
   /* ---------------------------------------------------------
      CHECK PROFILE EXISTS
   --------------------------------------------------------- */
   const checkProfileExists = async () => {
-    if (!userInfo?.address) return false;
+    if (!userInfo?.address || !userInfo?.username) return false;
 
-    // FIXED: Removed the salt calculation - use the existing function
-    const predictedSA = await sonicERC4337.getCorrectSmartAccountAddress(
-      userInfo.address  // Only pass ONE parameter
-    );
+    try {
+      // Use getAccountInfo which requires both ownerAddress AND username
+      const accountInfo = await sonicERC4337.getAccountInfo(
+        userInfo.address,
+        userInfo.username
+      );
+      const predictedSA = accountInfo.address;
 
-    const resp = await fetch("/api/profile/check", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ walletAddress: predictedSA })
-    });
+      const resp = await fetch("/api/profile/check", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ walletAddress: predictedSA })
+      });
 
-    const json = await resp.json();
-    return json.exists;
+      const json = await resp.json();
+      return json.exists;
+    } catch (error) {
+      console.error("Error checking profile:", error);
+      return false;
+    }
   };
 
   /* ---------------------------------------------------------
@@ -196,6 +207,15 @@ export function SonicWalletProvider({ children }) {
       }, 400);
     }
   }, [isAuthenticated, userInfo, hasProfile]);
+
+  /* ---------------------------------------------------------
+     REFRESH WHEN USERINFO CHANGES
+  --------------------------------------------------------- */
+  useEffect(() => {
+    if (isAuthenticated && userInfo?.address && userInfo?.username) {
+      refreshSmartAccountAndProfile(userInfo.address, userInfo.username);
+    }
+  }, [userInfo?.address, userInfo?.username, isAuthenticated]);
 
   /* ---------------------------------------------------------
      CONTEXT VALUE
