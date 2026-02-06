@@ -1,726 +1,594 @@
-// utils/sonic/erc4337.js - FIXED VERSION (USES ENTRYPOINT HASH)
+// utils/sonic/erc4337.js
 import { ethers } from "ethers";
+import {
+  FACTORY_ABI,
+  NICKNAME_REGISTRY_ABI,
+  SMART_ACCOUNT_ABI,
+  ENTRY_POINT_ABI,
+  PAYMASTER_ABI
+} from './abi.js';
 
-/* ================================================================
-   ENVIRONMENT CONFIGURATION
-================================================================ */
+// ============ CONFIGURATION ============
 const ENTRY_POINT = process.env.NEXT_PUBLIC_SONIC_ENTRY_POINT_ADDRESS;
 const FACTORY = process.env.NEXT_PUBLIC_SONIC_ACCOUNT_FACTORY_ADDRESS;
-const PAYMASTER = process.env.NEXT_PUBLIC_SONIC_PAYMASTER_ADDRESS;
-const REGISTRY = process.env.NEXT_PUBLIC_NICKNAME_REGISTRY_ADDRESS;
-const RPC_URL = process.env.SONIC_RPC_URL || "https://rpc.testnet.soniclabs.com";
-const CHAIN_ID = parseInt(process.env.NEXT_PUBLIC_SONIC_CHAIN_ID || "14601");
+const NICKNAME_REGISTRY = process.env.NEXT_PUBLIC_NICKNAME_REGISTRY_ADDRESS;
+const RPC_URL = process.env.NEXT_PUBLIC_SONIC_CHAIN_RPC;
+const CHAIN_ID = 14601; // Sonic testnet
 
-// ✅ SONIC GAS CONSTANTS - UPDATED TO REALISTIC VALUES
-const SONIC_MIN_BASE_FEE_GWEI = 55;
-const SONIC_PRIORITY_FEE_WEI = 1;
-const SONIC_MIN_TOTAL_WEI = ethers.parseUnits(SONIC_MIN_BASE_FEE_GWEI.toString(), "gwei") + BigInt(SONIC_PRIORITY_FEE_WEI);
-
-console.log("🚀 Sonic ERC4337 Config:");
-console.log("   EntryPoint:", ENTRY_POINT);
-console.log("   Sonic Gas:", ethers.formatUnits(SONIC_MIN_TOTAL_WEI, 'gwei'), "gwei");
-
-/* ================================================================
-   PROVIDER & CONSTANTS
-================================================================ */
-export const sonicProvider = new ethers.JsonRpcProvider(RPC_URL);
-
-// ✅ Factory ABI
-const FACTORY_ABI = [
-  "function createAccountWithUsername(address owner, string memory username) returns (address)",
-  "function getAddressByUsername(address owner, string memory username) view returns (address)",
-  "function canCreateWithUsername(address owner, string memory username) view returns (bool, string memory)",
-  "function entryPoint() view returns (address)",
-  "function nicknameRegistry() view returns (address)"
-];
-
-// ✅ Nickname Registry ABI
-const REGISTRY_ABI = [
-  "function isNicknameAvailable(string memory nickname) view returns (bool)",
-  "function getNicknameOwner(string memory nickname) view returns (address)",
-  "function getAddressNickname(address wallet) view returns (string memory)",
-  "function isValidNickname(string memory nickname) pure returns (bool)",
-  "function hasNickname(address wallet) view returns (bool)"
-];
-
-// ✅ SONIC ENTRYPOINT ABI v0.8.28 (Complete)
-const ENTRY_POINT_ABI = [
-  "function getNonce(address sender, uint192 key) view returns (uint256)",
-  "function getUserOpHash(tuple(address sender, uint256 nonce, bytes initCode, bytes callData, bytes32 accountGasLimits, uint256 preVerificationGas, bytes32 gasFees, bytes paymasterAndData, bytes signature) userOp) view returns (bytes32)",
-  "function handleOps(tuple(address sender, uint256 nonce, bytes initCode, bytes callData, bytes32 accountGasLimits, uint256 preVerificationGas, bytes32 gasFees, bytes paymasterAndData, bytes signature)[] ops, address beneficiary) external",
-  "function depositTo(address account) external payable",
-  "function getDepositInfo(address account) external view returns (tuple(uint112 deposit, bool staked, uint112 stake, uint32 unstakeDelaySec, uint48 withdrawTime) info)"
-];
-
-// ✅ Wallet ABI
-const WALLET_ABI = [
-  "function execute(address dest, uint256 value, bytes calldata func) external",
-  "function setProfile(string memory nickname, string memory bio, string memory storjUrl, uint256 pictureId) external",
-  "function setNickname(string memory nickname) external",
-  "function owner() view returns (address)",
-  "function entryPoint() view returns (address)",
-  "function nicknameRegistry() view returns (address)"
-];
-
-/* ================================================================
-   UTILITY FUNCTIONS
-================================================================ */
-export function normalizeAddress(addr) {
-  if (!addr || !ethers.isAddress(addr)) return addr;
-  return ethers.getAddress(addr);
+// ============ HELPER FUNCTIONS ============
+function getBytesLength(data) {
+  if (!data || data === "0x") return 0;
+  return (data.length - 2) / 2;
 }
 
-const NORMALIZED_ENTRY_POINT = normalizeAddress(ENTRY_POINT);
-const NORMALIZED_FACTORY = normalizeAddress(FACTORY);
-const NORMALIZED_PAYMASTER = normalizeAddress(PAYMASTER);
-const NORMALIZED_REGISTRY = normalizeAddress(REGISTRY);
+// ============ PROVIDER & UTILITIES ============
+export const sonicProvider = new ethers.JsonRpcProvider(RPC_URL);
 
-/* ================================================================
-   CORE FUNCTIONS
-================================================================ */
+export function normalizeAddress(address) {
+  if (!address || !ethers.isAddress(address)) return address;
+  return ethers.getAddress(address);
+}
 
-/**
- * Check nickname availability
- */
-export async function checkNicknameAvailability(nickname) {
-  console.log(`🔍 Checking nickname: "${nickname}"`);
+// ============ MISSING FUNCTIONS - ADDED ============
 
-  if (!NORMALIZED_REGISTRY) {
-    return { available: false, reason: "Nickname registry not configured" };
-  }
+// ✅ Alias for encodeProfileCreation (without "Call")
+export function encodeProfileCreation(params) {
+  return encodeProfileCreationCall(params);
+}
 
+// ✅ Send UserOperation to bundler or EntryPoint
+export async function sendUserOperation(signedUserOp, bundlerUrl = null, signer = null) {
   try {
-    const registry = new ethers.Contract(NORMALIZED_REGISTRY, REGISTRY_ABI, sonicProvider);
+    console.log("📤 Sending UserOperation...");
 
-    const isValid = await registry.isValidNickname(nickname);
+    // Option 1: Direct to EntryPoint (if no bundler URL)
+    if (!bundlerUrl) {
+      if (!signer) {
+        throw new Error("Signer required for direct EntryPoint submission");
+      }
+
+      const entryPoint = new ethers.Contract(ENTRY_POINT, ENTRY_POINT_ABI, signer);
+      const beneficiary = await signer.getAddress();
+      const tx = await entryPoint.handleOps([signedUserOp], beneficiary);
+
+      console.log("✅ UserOperation sent directly to EntryPoint:", tx.hash);
+      return {
+        success: true,
+        hash: tx.hash,
+        method: 'direct',
+        transactionHash: tx.hash
+      };
+    }
+
+    // Option 2: Send to bundler RPC
+    const response = await fetch(bundlerUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'eth_sendUserOperation',
+        params: [signedUserOp, ENTRY_POINT]
+      })
+    });
+
+    const result = await response.json();
+
+    if (result.error) {
+      throw new Error(`Bundler error: ${JSON.stringify(result.error)}`);
+    }
+
+    console.log("✅ UserOperation sent to bundler:", result.result);
+    return {
+      success: true,
+      userOpHash: result.result,
+      method: 'bundler'
+    };
+  } catch (error) {
+    console.error('❌ sendUserOperation failed:', error);
+    throw error;
+  }
+}
+
+// ✅ Add Paymaster Signature/Data
+export async function addPaymasterSignature(userOp, paymasterData) {
+  try {
+    console.log("🔧 Adding paymaster data to UserOperation");
+
+    if (!paymasterData || paymasterData === "0x") {
+      return userOp;
+    }
+
+    // Ensure paymasterData is properly formatted
+    const formattedPaymasterData = paymasterData.startsWith("0x")
+      ? paymasterData
+      : `0x${paymasterData}`;
+
+    return {
+      ...userOp,
+      paymasterAndData: formattedPaymasterData
+    };
+  } catch (error) {
+    console.error('❌ addPaymasterSignature failed:', error);
+    throw error;
+  }
+}
+
+// ✅ Get UserOperation Receipt
+export async function getUserOperationReceipt(userOpHash, maxAttempts = 30, interval = 2000) {
+  try {
+    console.log(`🔍 Checking receipt for UserOp: ${userOpHash}`);
+
+    const entryPoint = new ethers.Contract(ENTRY_POINT, ENTRY_POINT_ABI, sonicProvider);
+
+    // Poll for events
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const filter = entryPoint.filters.UserOperationEvent(userOpHash);
+      const events = await entryPoint.queryFilter(filter, -10); // Check last 10 blocks
+
+      if (events.length > 0) {
+        const event = events[0];
+        console.log("✅ Found UserOperation receipt");
+        return {
+          success: true,
+          found: true,
+          event: {
+            userOpHash: event.args.userOpHash,
+            sender: event.args.sender,
+            paymaster: event.args.paymaster,
+            nonce: event.args.nonce.toString(),
+            success: event.args.success,
+            actualGasCost: event.args.actualGasCost.toString(),
+            actualGasUsed: event.args.actualGasUsed.toString()
+          },
+          transactionHash: event.transactionHash,
+          blockNumber: event.blockNumber,
+          attempts: attempt + 1
+        };
+      }
+
+      // Wait before next attempt
+      if (attempt < maxAttempts - 1) {
+        await new Promise(resolve => setTimeout(resolve, interval));
+      }
+    }
+
+    console.log("⚠️ UserOperation receipt not found after polling");
+    return {
+      success: true,
+      found: false,
+      message: "Receipt not found after polling"
+    };
+  } catch (error) {
+    console.error('❌ getUserOperationReceipt failed:', error);
+    return {
+      success: false,
+      error: error.message
+    };
+  }
+}
+
+// ✅ Estimate Gas for UserOperation
+export async function estimateUserOperationGas(userOp) {
+  try {
+    console.log("🧮 Estimating gas for UserOperation");
+
+    // Simple estimation based on operation type
+    const hasInitCode = userOp.initCode && userOp.initCode !== "0x";
+    const hasPaymaster = userOp.paymasterAndData && userOp.paymasterAndData !== "0x";
+
+    const basePreVerificationGas = 50000n;
+    const baseVerificationGas = hasInitCode ? 200000n : 150000n;
+    const baseCallGas = 200000n;
+
+    // Add extra for paymaster
+    const paymasterVerificationGas = hasPaymaster ? 100000n : 0n;
+    const paymasterPostOpGas = hasPaymaster ? 50000n : 0n;
+
+    return {
+      preVerificationGas: basePreVerificationGas,
+      verificationGas: baseVerificationGas + paymasterVerificationGas,
+      callGas: baseCallGas,
+      paymasterVerificationGas,
+      paymasterPostOpGas,
+      total: basePreVerificationGas + baseVerificationGas + baseCallGas + paymasterVerificationGas + paymasterPostOpGas
+    };
+  } catch (error) {
+    console.error('❌ estimateUserOperationGas failed:', error);
+    throw error;
+  }
+}
+
+// ✅ Build Complete UserOperation (all-in-one)
+export async function buildCompleteUserOperation(params) {
+  try {
+    const { sender, callData, initCode = "0x", signer, paymaster = null } = params;
+
+    console.log("🏗️ Building complete UserOperation...");
+
+    if (!signer) {
+      throw new Error("Signer required for building complete UserOperation");
+    }
+
+    // Get nonce
+    const entryPoint = new ethers.Contract(ENTRY_POINT, ENTRY_POINT_ABI, sonicProvider);
+    const nonce = await entryPoint.getNonce(sender, 0);
+
+    console.log(`📝 Using nonce: ${nonce}`);
+
+    // Build UserOperation
+    const userOp = await buildUserOperation({
+      sender,
+      initCode,
+      callData,
+      nonce,
+      paymaster
+    });
+
+    // Sign UserOperation
+    const signedUserOp = await signUserOperation(userOp, signer);
+
+    console.log("✅ Complete UserOperation built and signed");
+
+    return signedUserOp;
+  } catch (error) {
+    console.error('❌ buildCompleteUserOperation failed:', error);
+    throw error;
+  }
+}
+
+// ============ CORE FUNCTIONS ============
+
+export async function checkNicknameAvailability(nickname) {
+  try {
+    const registry = new ethers.Contract(NICKNAME_REGISTRY, NICKNAME_REGISTRY_ABI, sonicProvider);
+    const isValid = await registry.validateNickname(nickname);
     if (!isValid) {
       return { available: false, reason: "Invalid nickname format" };
     }
-
     const isAvailable = await registry.isNicknameAvailable(nickname);
     return {
       available: isAvailable,
-      reason: isAvailable ? "Available" : "Nickname already taken"
+      reason: isAvailable ? "Nickname available" : "Nickname already taken"
     };
   } catch (error) {
-    console.error("Error checking nickname:", error);
+    console.error("❌ Error checking nickname:", error);
     return { available: false, reason: error.message };
   }
 }
 
-/**
- * Get account info from factory
- */
-export async function getAccountInfo(owner, username) {
-  console.log(`\n🔍 Getting account info for ${username}...`);
-
-  if (!NORMALIZED_FACTORY) {
-    throw new Error("Factory not configured");
-  }
-
-  const factory = new ethers.Contract(NORMALIZED_FACTORY, FACTORY_ABI, sonicProvider);
-
-  try {
-    console.log(`   Checking canCreateWithUsername...`);
-    const [canCreate, reason] = await factory.canCreateWithUsername(owner, username);
-    console.log(`   Result: ${canCreate}, Reason: ${reason}`);
-
-    if (!canCreate) {
-      throw new Error(`Cannot create account: ${reason}`);
-    }
-
-    console.log(`   Getting predicted address...`);
-    const address = await factory.getAddressByUsername(owner, username);
-    const normalizedAddress = normalizeAddress(address);
-    console.log(`   Predicted address: ${normalizedAddress}`);
-
-    console.log(`   Checking if wallet exists...`);
-    const code = await sonicProvider.getCode(normalizedAddress);
-    const exists = code !== '0x';
-    console.log(`   Wallet exists: ${exists}`);
-
-    let initCode = "0x";
-    if (!exists) {
-      console.log("   Building initCode for deployment...");
-      const createCalldata = factory.interface.encodeFunctionData(
-        "createAccountWithUsername",
-        [owner, username]
-      );
-      initCode = ethers.concat([
-        ethers.getBytes(NORMALIZED_FACTORY),
-        ethers.getBytes(createCalldata)
-      ]);
-    }
-
-    return {
-      address: normalizedAddress,
-      initCode,
-      exists,
-      factory: NORMALIZED_FACTORY,
-      registry: NORMALIZED_REGISTRY
-    };
-
-  } catch (error) {
-    console.error("❌ Error getting account info:", error.message);
-    throw error;
-  }
-}
-
-/**
- * Get nonce from EntryPoint
- */
-export async function getNonce(senderAddress, key = 0) {
-  try {
-    const entryPoint = new ethers.Contract(NORMALIZED_ENTRY_POINT, ENTRY_POINT_ABI, sonicProvider);
-    const nonce = await entryPoint.getNonce(senderAddress, key);
-    return nonce;
-  } catch (error) {
-    console.log("⚠️ Could not get nonce, using 0");
-    return 0n;
-  }
-}
-
-/**
- * Build UserOperation for Sonic v0.8.0 (Packed format)
- */
-export async function buildUserOp({ sender, initCode, callData, nonce }) {
-  console.log("\n🔧 Building UserOperation for Sonic v0.8.0...");
-
-  const normalizedSender = normalizeAddress(sender);
-
-  // ✅ SONIC GAS: 55 Gwei + 1 wei
-  const maxPriorityFeePerGas = BigInt(SONIC_PRIORITY_FEE_WEI);
-  const maxFeePerGas = SONIC_MIN_TOTAL_WEI;
-
-  console.log(`✅ Sonic Gas Set:`);
-  console.log(`   maxFeePerGas: ${ethers.formatUnits(maxFeePerGas, 'gwei')} gwei`);
-  console.log(`   maxPriorityFeePerGas: ${maxPriorityFeePerGas} wei`);
-
-  // Gas limits
-  const hasInitCode = initCode && initCode !== "0x";
-  const gasLimits = hasInitCode ? {
-    // For deployment (create account)
-    callGasLimit: 300000n,        // 0.3M
-    verificationGasLimit: 200000n,  // 0.2M
-    preVerificationGas: 50000n      // 0.05M
-  } : {
-    // For regular operation (account already deployed)
-    callGasLimit: 200000n,        // 0.2M
-    verificationGasLimit: 100000n,  // 0.1M
-    preVerificationGas: 30000n      // 0.03M
-  };
-
-  console.log(`✅ REALISTIC Gas Limits:`);
-  console.log(`   callGasLimit: ${gasLimits.callGasLimit}`);
-  console.log(`   verificationGasLimit: ${gasLimits.verificationGasLimit}`);
-  console.log(`   preVerificationGas: ${gasLimits.preVerificationGas}`);
-
-  // Paymaster data (without signature initially)
-  const validUntil = Math.floor(Date.now() / 1000) + 3600;
-  const validAfter = Math.floor(Date.now() / 1000);
-  const validUntilHex = ethers.toBeHex(validUntil).slice(2).padStart(12, '0');
-  const validAfterHex = ethers.toBeHex(validAfter).slice(2).padStart(12, '0');
-  const paymasterAndData = ethers.concat([
-    NORMALIZED_PAYMASTER,
-    "0x" + validUntilHex,
-    "0x" + validAfterHex,
-    "0x" + "00".repeat(65) // placeholder for signature
-  ]);
-
-  // ✅ Sonic v0.8.0 uses PACKED format
-  const userOp = {
-    sender: normalizedSender,
-    nonce: ethers.toBeHex(nonce),
-    initCode: initCode || "0x",
-    callData: callData || "0x",
-    // Packed fields for v0.8.0
-    accountGasLimits: ethers.solidityPacked(
-      ["uint128", "uint128"],
-      [gasLimits.verificationGasLimit, gasLimits.callGasLimit]  // verification first, then call
-    ),
-    preVerificationGas: ethers.toBeHex(gasLimits.preVerificationGas),
-    gasFees: ethers.solidityPacked(
-      ["uint128", "uint128"],
-      [maxPriorityFeePerGas, maxFeePerGas]  // priority first, then max
-    ),
-    paymasterAndData,
-    signature: "0x"
-  };
-
-  console.log('✅ Sonic v0.8.0 UserOp Built:');
-  console.log('   accountGasLimits:', userOp.accountGasLimits);
-  console.log('   gasFees:', userOp.gasFees);
-  console.log('   Max cost estimate:', ethers.formatEther(
-    BigInt(gasLimits.callGasLimit + gasLimits.verificationGasLimit + gasLimits.preVerificationGas) * maxFeePerGas
-  ), 'ETH');
-
-  return userOp;
-}
-
-/**
- * Calculate UserOp hash using EntryPoint's method (IMPORTANT: Use EntryPoint's hash!)
- */
-export async function getUserOpHash(userOp) {
-  console.log("\n🔢 Calculating UserOp hash...");
-
-  try {
-    const entryPoint = new ethers.Contract(NORMALIZED_ENTRY_POINT, ENTRY_POINT_ABI, sonicProvider);
-
-    // ✅ CRITICAL: Use EntryPoint's getUserOpHash to ensure hash matches!
-    console.log('📞 Calling EntryPoint.getUserOpHash...');
-    const hash = await entryPoint.getUserOpHash(userOp);
-    console.log(`✅ UserOp Hash (from EntryPoint): ${hash}`);
-    return hash;
-
-  } catch (error) {
-    console.error("❌ EntryPoint.getUserOpHash failed:", error);
-    console.log("⚠️ Falling back to manual calculation...");
-
-    // Manual fallback calculation (try different packing orders)
-    return calculateUserOpHashManually(userOp);
-  }
-}
-
-/**
- * Manual UserOp hash calculation (fallback)
- */
-function calculateUserOpHashManually(userOp) {
-  console.log('⚠️ WARNING: Using manual hash calculation - may not match EntryPoint!');
-
-  try {
-    // PackedUserOperation encoding for v0.8.0
-    const packedUserOp = ethers.AbiCoder.defaultAbiCoder().encode(
-      [
-        "address",  // sender
-        "uint256",  // nonce
-        "bytes",    // initCode
-        "bytes",    // callData
-        "bytes32",  // accountGasLimits
-        "uint256",  // preVerificationGas
-        "bytes32",  // gasFees
-        "bytes",    // paymasterAndData
-        "bytes"     // signature
-      ],
-      [
-        userOp.sender,
-        userOp.nonce,
-        userOp.initCode,
-        userOp.callData,
-        userOp.accountGasLimits,
-        userOp.preVerificationGas,
-        userOp.gasFees,
-        userOp.paymasterAndData,
-        "0x" // signature excluded from hash
-      ]
-    );
-
-    const userOpHash = ethers.keccak256(packedUserOp);
-
-    // Hash with EntryPoint address and chainId
-    const chainId = CHAIN_ID;
-    const finalHash = ethers.keccak256(
-      ethers.AbiCoder.defaultAbiCoder().encode(
-        ["bytes32", "address", "uint256"],
-        [userOpHash, NORMALIZED_ENTRY_POINT, chainId]
-      )
-    );
-
-    console.log(`✅ UserOp Hash (manual): ${finalHash}`);
-    console.log('⚠️ Note: Manual hash may differ from EntryPoint calculation!');
-    return finalHash;
-
-  } catch (error) {
-    console.error("❌ Manual hash calculation failed:", error);
-    throw new Error("Failed to calculate UserOp hash");
-  }
-}
-
-/**
- * Sign UserOp hash with Ethereum prefix (matches Solidity)
- */
-export async function signUserOpHash(userOpHash, signer) {
-    console.log(`\n✍️ Signing UserOp hash with Ethereum prefix...`);
-    console.log(`   Hash to sign: ${userOpHash}`);
-
-    try {
-        // In Solidity we hash with: keccak256("\x19Ethereum Signed Message:\n32" + userOpHash)
-        // Ethers.js signMessage() already does this prefixing automatically
-
-        console.log(`   Signer address: ${await signer.getAddress()}`);
-        const signature = await signer.signMessage(ethers.getBytes(userOpHash));
-
-        console.log(`✅ ECDSA signature created: ${signature.slice(0, 30)}...`);
-        console.log(`   Signature length: ${(signature.length - 2) / 2} bytes`);
-
-        // Verify the signature
-        const recoveredAddress = ethers.verifyMessage(
-            ethers.getBytes(userOpHash),
-            signature
-        );
-        console.log(`   Recovered address: ${recoveredAddress}`);
-        console.log(`   Matches signer: ${recoveredAddress.toLowerCase() === (await signer.getAddress()).toLowerCase() ? '✅ YES' : '❌ NO'}`);
-
-        return signature;
-
-    } catch (error) {
-        console.error("❌ Failed to sign UserOp hash:", error);
-        throw new Error(`Signing failed: ${error.message}`);
-    }
-}
-
-/**
- * Add paymaster signature to UserOperation
- */
-export async function addPaymasterSignature(userOp, userOpHash, paymasterSigner) {
-  console.log(`\n💰 Adding paymaster signature...`);
-  console.log(`   UserOp hash: ${userOpHash}`);
-
-  try {
-    // Sign the hash with paymaster
-    console.log(`   Paymaster signer: ${await paymasterSigner.getAddress()}`);
-    const paymasterSig = await signUserOpHash(userOpHash, paymasterSigner);
-
-    // Extract timestamps from existing paymasterAndData
-    const currentPaymasterAndData = userOp.paymasterAndData;
-    if (!currentPaymasterAndData || currentPaymasterAndData.length < 138) {
-      throw new Error("Invalid paymasterAndData format");
-    }
-
-    // Keep first 44 bytes (paymaster + validUntil + validAfter)
-    const prefix = currentPaymasterAndData.slice(0, 90); // 0x + 20 bytes + 12 + 12 = 45 bytes * 2 = 90 chars
-
-    // Replace signature part with actual signature
-    const sigHex = paymasterSig.startsWith('0x') ? paymasterSig.slice(2) : paymasterSig;
-
-    // Ensure signature is 65 bytes (130 hex chars)
-    if (sigHex.length !== 130) {
-      throw new Error(`Invalid signature length: ${sigHex.length} chars, expected 130`);
-    }
-
-    const newPaymasterAndData = prefix + sigHex;
-
-    console.log(`✅ Paymaster signature added`);
-    console.log(`   New paymasterAndData length: ${(newPaymasterAndData.length - 2) / 2} bytes`);
-
-    return {
-      ...userOp,
-      paymasterAndData: newPaymasterAndData
-    };
-
-  } catch (error) {
-    console.error("❌ Failed to add paymaster signature:", error);
-    throw error;
-  }
-}
-
-/**
- * Build call data for profile creation
- */
-export function encodeProfileCreation(nickname, bio = "", storjUrl = "", pictureId = 1) {
-  try {
-    const walletInterface = new ethers.Interface(WALLET_ABI);
-    return walletInterface.encodeFunctionData("setProfile", [
-      nickname,
-      bio,
-      storjUrl,
-      pictureId
-    ]);
-  } catch (error) {
-    console.error("❌ Failed to encode profile creation:", error);
-    throw error;
-  }
-}
-
-/**
- * Get user's nickname from registry
- */
-export async function getUserNickname(walletAddress) {
-  if (!NORMALIZED_REGISTRY) return "";
-
-  try {
-    const registry = new ethers.Contract(NORMALIZED_REGISTRY, REGISTRY_ABI, sonicProvider);
-    const nickname = await registry.getAddressNickname(walletAddress);
-    return nickname;
-  } catch (error) {
-    console.log("⚠️ Could not get nickname:", error.message);
-    return "";
-  }
-}
-
-/**
- * Check if nickname is owned by user
- */
 export async function isNicknameOwnedByUser(nickname, walletAddress) {
-  if (!NORMALIZED_REGISTRY) return false;
-
   try {
-    const registry = new ethers.Contract(NORMALIZED_REGISTRY, REGISTRY_ABI, sonicProvider);
-    const owner = await registry.getNicknameOwner(nickname);
-    return owner.toLowerCase() === walletAddress.toLowerCase();
+    const NICKNAME_REGISTRY = process.env.NEXT_PUBLIC_NICKNAME_REGISTRY_ADDRESS;
+    const registry = new ethers.Contract(NICKNAME_REGISTRY, REGISTRY_ABI, sonicProvider);
+
+    const nicknameOwner = await registry.getNicknameOwner(nickname);
+    return normalizeAddress(nicknameOwner) === normalizeAddress(walletAddress);
   } catch (error) {
-    console.log("⚠️ Could not check nickname ownership:", error.message);
+    console.error("Error checking nickname ownership:", error);
     return false;
   }
 }
 
-/**
- * Send UserOperation to bundler
- */
-export async function sendUserOperation(userOp, bundlerUrl = null) {
-  console.log("\n📤 Sending UserOperation to bundler...");
-
-  const bundlerRpc = bundlerUrl || process.env.SONIC_BUNDLER_URL || "http://localhost:4337/";
-  const bundler = new ethers.JsonRpcProvider(bundlerRpc);
-
+export async function getSmartAccountInfo(ownerAddress, nickname) {
   try {
-    // Verify bundler connection
-    const chainId = await bundler.send("eth_chainId", []);
-    console.log("   ✅ Bundler connected, chainId:", parseInt(chainId));
+    const factory = new ethers.Contract(FACTORY, FACTORY_ABI, sonicProvider);
+    const [canCreate, reason] = await factory.canCreateAccount(ownerAddress, nickname);
+    if (!canCreate) throw new Error(`Cannot create account: ${reason}`);
 
-    // Prepare UserOperation for bundler
-    const userOpForBundler = {
-      sender: userOp.sender,
-      nonce: userOp.nonce,
-      initCode: userOp.initCode,
-      callData: userOp.callData,
-      accountGasLimits: userOp.accountGasLimits,
-      preVerificationGas: userOp.preVerificationGas,
-      gasFees: userOp.gasFees,
-      paymasterAndData: userOp.paymasterAndData,
-      signature: userOp.signature,
-      // Include unpacked fields for compatibility
-      callGasLimit: ethers.toBeHex(ethers.dataSlice(userOp.accountGasLimits, 16)),
-      verificationGasLimit: ethers.toBeHex(ethers.dataSlice(userOp.accountGasLimits, 0, 16)),
-      maxFeePerGas: ethers.toBeHex(ethers.dataSlice(userOp.gasFees, 16)),
-      maxPriorityFeePerGas: ethers.toBeHex(ethers.dataSlice(userOp.gasFees, 0, 16))
-    };
+    const predictedAddress = await factory.computeAddress(ownerAddress, nickname);
+    const normalizedAddress = normalizeAddress(predictedAddress);
+    const code = await sonicProvider.getCode(normalizedAddress);
+    const exists = code !== "0x";
 
-    console.log("   Sending to EntryPoint:", NORMALIZED_ENTRY_POINT);
-    console.log("   Gas limits:", {
-      callGasLimit: userOpForBundler.callGasLimit,
-      verificationGasLimit: userOpForBundler.verificationGasLimit,
-      preVerificationGas: userOpForBundler.preVerificationGas
-    });
+    let initCode = "0x";
+    if (!exists) {
+      const createCalldata = factory.interface.encodeFunctionData("createAccount", [ownerAddress, nickname]);
+      initCode = ethers.concat([ethers.getBytes(FACTORY), ethers.getBytes(createCalldata)]);
+    }
 
-    // Send to bundler
-    console.log("   📨 Calling eth_sendUserOperation...");
-    const userOpHash = await bundler.send("eth_sendUserOperation", [
-      userOpForBundler,
-      NORMALIZED_ENTRY_POINT
-    ]);
+    const deploymentData = await factory.getDeploymentData(ownerAddress, nickname);
 
-    console.log("\n✅ UserOperation submitted!");
-    console.log("   UserOp Hash:", userOpHash);
-
-    return userOpHash;
-
-  } catch (error) {
-    console.error("❌ Failed to send UserOperation:");
-    console.error("   Error:", error.message);
-
-    if (error.error) {
-      console.error("   RPC Error:", error.error.message);
-      if (error.error.data) {
-        console.error("   Error data:", JSON.stringify(error.error.data, null, 2));
+    return {
+      address: normalizedAddress,
+      exists,
+      initCode,
+      owner: ownerAddress,
+      nickname,
+      deploymentData: {
+        predictedAddress: deploymentData.predictedAddress,
+        initCode: deploymentData.initCode,
+        salt: deploymentData.salt
       }
-    }
-
-    if (error.payload) {
-      console.error("   Payload method:", error.payload.method);
-    }
-
+    };
+  } catch (error) {
+    console.error("❌ Error getting smart account info:", error);
     throw error;
   }
 }
 
-/**
- * Get UserOperation receipt
- */
-export async function getUserOperationReceipt(userOpHash, bundlerUrl = null) {
-  const bundlerRpc = bundlerUrl || process.env.SONIC_BUNDLER_URL || "http://localhost:4337/";
-  const bundler = new ethers.JsonRpcProvider(bundlerRpc);
+// In utils/sonic/erc4337.js - FIX buildUserOperation():
+
+export async function buildUserOperation(params) {
+  const { sender, initCode = "0x", callData, nonce = 0n, paymaster = null } = params;
+
+  const hasInitCode = initCode && initCode !== "0x";
+
+  // Gas values for Sonic
+  const verificationGasLimit = hasInitCode ? 300000n : 200000n;
+  const callGasLimit = 300000n;
+  const preVerificationGas = 100000n;
+  const maxPriorityFeePerGas = ethers.parseUnits("2", "gwei");
+  const maxFeePerGas = ethers.parseUnits("60", "gwei");
+
+  let paymasterAndData = "0x";
+  if (paymaster && ethers.isAddress(paymaster)) {
+    try {
+      // SIMPLE PAYMASTER FORMAT THAT WORKS
+      const paymasterBytes = ethers.getBytes(paymaster); // 20 bytes
+      const gasLimitBytes = ethers.getBytes(ethers.zeroPadValue("0x", 64)); // 64 bytes zeros
+
+      paymasterAndData = ethers.concat([
+        paymasterBytes,
+        gasLimitBytes,
+        "0x"
+      ]);
+
+      console.log("   Paymaster data added (simple format)");
+    } catch (error) {
+      console.error("❌ Paymaster format error:", error);
+      paymasterAndData = "0x";
+    }
+  }
+
+  const userOp = {
+    sender: normalizeAddress(sender),
+    nonce: ethers.toBeHex(nonce),
+    initCode: initCode,
+    callData: callData,
+    accountGasLimits: ethers.solidityPacked(["uint128", "uint128"], [verificationGasLimit, callGasLimit]),
+    preVerificationGas: ethers.toBeHex(preVerificationGas),
+    gasFees: ethers.solidityPacked(["uint128", "uint128"], [maxPriorityFeePerGas, maxFeePerGas]),
+    paymasterAndData,
+    signature: "0x"
+  };
+
+  console.log("✅ Built UserOperation with paymaster:", paymasterAndData !== "0x");
+  return userOp;
+}
+
+export async function getUserOpHash(userOp) {
+  try {
+    const entryPoint = new ethers.Contract(ENTRY_POINT, ENTRY_POINT_ABI, sonicProvider);
+    const hash = await entryPoint.getUserOpHash(userOp);
+    console.log("✅ UserOp hash:", hash);
+    return hash;
+  } catch (error) {
+    console.error("❌ Failed to get UserOp hash:", error);
+    throw error;
+  }
+}
+
+export async function signUserOperation(userOp, signer) {
+  try {
+    // ✅ FIXED: Use your getUserOpHash function, not undefined entryPoint
+    const userOpHash = await getUserOpHash(userOp);
+    const signature = await signer.signMessage(ethers.getBytes(userOpHash));
+
+    console.log("✅ Signed UserOperation:", {
+      signer: await signer.getAddress(),
+      signatureLength: (signature.length - 2) / 2
+    });
+
+    return { ...userOp, signature };
+  } catch (error) {
+    console.error("❌ Failed to sign UserOperation:", error);
+    throw error;
+  }
+}
+
+export function encodeProfileCreationCall(params) {
+  const { smartAccountAddress, nickname, bio = "", storjUrl = "", pictureId = 1 } = params;
+
+  const accountInterface = new ethers.Interface(SMART_ACCOUNT_ABI);
+
+  // ✅ FIXED: Only ONE setProfileCall declaration
+  const setProfileCall = accountInterface.encodeFunctionData("setProfile", [
+    nickname, bio, storjUrl, pictureId
+  ]);
+
+  // ✅ FIXED: Use smartAccountAddress from params, not userOp.sender
+  const callData = accountInterface.encodeFunctionData("execute", [
+    smartAccountAddress,
+    0n,
+    setProfileCall
+  ]);
+
+  console.log("✅ Encoded profile creation:", {
+    nickname,
+    callDataLength: getBytesLength(callData)
+  });
+
+  return callData;
+}
+
+export async function createProfile(params) {
+  const { ownerSigner, nickname, bio = "", storjUrl = "", pictureId = 1, paymaster = null } = params;
+
+  console.log("🚀 Starting profile creation...");
+  console.log("Owner:", await ownerSigner.getAddress());
+  console.log("Nickname:", nickname);
 
   try {
-    const receipt = await bundler.send("eth_getUserOperationReceipt", [userOpHash]);
-    return receipt;
+    const ownerAddress = await ownerSigner.getAddress();
+
+    const nicknameCheck = await checkNicknameAvailability(nickname);
+    if (!nicknameCheck.available) throw new Error(`Nickname check failed: ${nicknameCheck.reason}`);
+
+    const accountInfo = await getSmartAccountInfo(ownerAddress, nickname);
+    console.log("Smart account:", accountInfo.address);
+    console.log("Needs deployment:", accountInfo.initCode !== "0x");
+
+    const entryPoint = new ethers.Contract(ENTRY_POINT, ENTRY_POINT_ABI, sonicProvider);
+    const nonce = await entryPoint.getNonce(accountInfo.address, 0);
+    console.log("Nonce:", nonce.toString());
+
+    const callData = encodeProfileCreationCall({
+      smartAccountAddress: accountInfo.address,
+      nickname,
+      bio,
+      storjUrl,
+      pictureId
+    });
+
+    const userOp = await buildUserOperation({
+      sender: accountInfo.address,
+      initCode: accountInfo.initCode,
+      callData,
+      nonce,
+      paymaster
+    });
+
+    const signedUserOp = await signUserOperation(userOp, ownerSigner);
+
+    const entryPointWithSigner = entryPoint.connect(ownerSigner);
+    const tx = await entryPointWithSigner.handleOps([signedUserOp], ownerAddress);
+
+    console.log("✅ Transaction sent! Hash:", tx.hash);
+
+    const receipt = await tx.wait();
+
+    console.log("🎉 Profile created!");
+    console.log("Smart Account:", accountInfo.address);
+    console.log("Transaction:", receipt.hash);
+
+    return {
+      success: true,
+      smartAccount: accountInfo.address,
+      transactionHash: receipt.hash,
+      blockNumber: receipt.blockNumber,
+      needsDeployment: accountInfo.initCode !== "0x"
+    };
+
   } catch (error) {
-    console.log("⚠️ Could not get receipt:", error.message);
+    console.error("❌ Profile creation failed:", error);
+    throw error;
+  }
+}
+
+export async function checkProfileExists(smartAccountAddress) {
+  try {
+    const account = new ethers.Contract(smartAccountAddress, SMART_ACCOUNT_ABI, sonicProvider);
+    const hasProfile = await account.hasProfile();
+    return { exists: hasProfile };
+  } catch (error) {
+    console.error("Error checking profile:", error);
+    return { exists: false, error: error.message };
+  }
+}
+
+export async function getSmartAccountOwner(smartAccountAddress) {
+  try {
+    const account = new ethers.Contract(smartAccountAddress, SMART_ACCOUNT_ABI, sonicProvider);
+    const owner = await account.owner();
+    return { success: true, owner };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+}
+
+export async function sendToBundler(userOp, bundlerUrl = null) {
+  try {
+    const url = bundlerUrl || process.env.NEXT_PUBLIC_SONIC_BUNDLER_URL || "http://localhost:4337";
+    const ENTRY_POINT = process.env.NEXT_PUBLIC_SONIC_ENTRY_POINT_ADDRESS;
+
+    console.log("📤 Sending to bundler:", url);
+
+    const response = await fetch(`${url}/rpc`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "eth_sendUserOperation",
+        params: [userOp, ENTRY_POINT]
+      })
+    });
+
+    const result = await response.json();
+
+    if (result.error) {
+      throw new Error(`Bundler error: ${JSON.stringify(result.error)}`);
+    }
+
+    return result.result;
+  } catch (error) {
+    console.error("❌ sendToBundler failed:", error);
+    throw error;
+  }
+}
+
+export async function getBundlerReceipt(userOpHash, bundlerUrl = null) {
+  try {
+    const url = bundlerUrl || process.env.NEXT_PUBLIC_SONIC_BUNDLER_URL || "http://localhost:4337";
+
+    const response = await fetch(`${url}/rpc`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "eth_getUserOperationReceipt",
+        params: [userOpHash]
+      })
+    });
+
+    const result = await response.json();
+    return result.result;
+  } catch (error) {
+    console.error("❌ getBundlerReceipt failed:", error);
     return null;
   }
 }
 
-/* ================================================================
-   MAIN PROFILE CREATION FUNCTION
-================================================================ */
-
-/**
- * Complete gasless profile creation flow
- */
-export async function createGaslessProfile(ownerSigner, paymasterSigner, username, nickname, bio = "", storjUrl = "", pictureId = 1) {
-  console.log('\n' + '='.repeat(60));
-  console.log('🚀 Gasless Profile Creation for Sonic v0.8.0 - SECURE');
-  console.log('='.repeat(60));
-
-  console.log(`Creating profile with:`);
-  console.log(`   Username: ${username}`);
-  console.log(`   Nickname: ${nickname}`);
-  console.log(`   Bio: ${bio || '(empty)'}`);
-  console.log(`   Storj URL: ${storjUrl || '(empty)'}`);
-  console.log(`   Picture ID: ${pictureId}`);
-
-  console.log('\n1. ✅ Validating inputs...');
-
-  // Validate inputs
-  if (!username || !nickname) {
-    throw new Error('Username and nickname are required');
-  }
-
-  console.log('\n2. 🔐 Creating owner wallet securely...');
-  const ownerAddress = await ownerSigner.getAddress();
-  console.log(`   Owner address: ${ownerAddress}`);
-
-  console.log('\n3. 🔍 Checking nickname availability...');
-  const nicknameCheck = await checkNicknameAvailability(nickname);
-  if (!nicknameCheck.available) {
-    throw new Error(`Nickname "${nickname}" not available: ${nicknameCheck.reason}`);
-  }
-  console.log(`   ✅ Nickname available`);
-
-  console.log('\n4. 🔍 Getting smart account info...');
-  const accountInfo = await getAccountInfo(ownerAddress, username);
-  console.log(`   Smart account address: ${accountInfo.address}`);
-  console.log(`   Needs deployment: ${accountInfo.initCode !== '0x' ? '✅ YES' : '❌ NO'}`);
-
-  console.log('\n5. 🔢 Getting nonce...');
-  const nonce = await getNonce(accountInfo.address);
-  console.log(`   Nonce: ${nonce}`);
-
-  console.log('\n6. 📝 Building call data...');
-  const callData = encodeProfileCreation(nickname, bio, storjUrl, pictureId);
-  console.log(`   Call data length: ${(callData.length - 2) / 2} bytes`);
-
-  console.log('\n7. 🏗️ Building UserOperation...');
-  const userOp = await buildUserOp({
-    sender: accountInfo.address,
-    initCode: accountInfo.initCode,
-    callData,
-    nonce
-  });
-
-  console.log('\n8. 🔢 Calculating UserOp hash...');
-  const userOpHash = await getUserOpHash(userOp);
-  console.log(`   UserOp Hash: ${userOpHash}`);
-
-  console.log('\n9. ✍️ Adding user ECDSA signature...');
-  const userSignature = await signUserOpHash(userOpHash, ownerSigner);
-  const signedUserOp = {
-    ...userOp,
-    signature: userSignature
-  };
-  console.log(`   ✅ User signature added`);
-
-  console.log('\n10. 💰 Adding paymaster signature...');
-  const finalUserOp = await addPaymasterSignature(signedUserOp, userOpHash, paymasterSigner);
-  console.log(`   ✅ Paymaster signature added`);
-
-  console.log('\n11. 📤 Sending to bundler...');
-  const submittedHash = await sendUserOperation(finalUserOp);
-
-  console.log('\n' + '='.repeat(60));
-  console.log('🎉 PROFILE CREATION INITIATED SUCCESSFULLY!');
-  console.log('='.repeat(60));
-  console.log(`Smart Account: ${accountInfo.address}`);
-  console.log(`UserOp Hash: ${submittedHash}`);
-  console.log(`Owner: ${ownerAddress}`);
-  console.log(`Username: ${username}`);
-  console.log(`Nickname: ${nickname}`);
-  console.log('\n⏳ Waiting for transaction confirmation...');
-
-  // Wait for receipt
-  let receipt = null;
-  let attempts = 0;
-  const maxAttempts = 30; // 30 seconds max
-
-  while (!receipt && attempts < maxAttempts) {
-    await new Promise(resolve => setTimeout(resolve, 1000));
-    receipt = await getUserOperationReceipt(submittedHash);
-    attempts++;
-
-    if (attempts % 5 === 0) {
-      console.log(`   Still waiting... (${attempts}s)`);
-    }
-  }
-
-  if (receipt) {
-    console.log('\n✅ PROFILE CREATION CONFIRMED!');
-    console.log(`   Transaction Hash: ${receipt.transactionHash}`);
-    console.log(`   Block Number: ${receipt.blockNumber}`);
-    console.log(`   Success: ${receipt.success ? '✅ YES' : '❌ NO'}`);
-
-    if (!receipt.success && receipt.revertReason) {
-      console.log(`   Revert Reason: ${receipt.revertReason}`);
-    }
-  } else {
-    console.log('\n⚠️ Could not get receipt within timeout');
-    console.log(`   UserOp Hash: ${submittedHash}`);
-    console.log(`   Check status later using this hash`);
-  }
-
-  return {
-    smartAccount: accountInfo.address,
-    userOpHash: submittedHash,
-    receipt,
-    username,
-    nickname
-  };
-}
-
-/* ================================================================
-   EXPORT
-================================================================ */
+// ============ EXPORT ============
 export const sonicERC4337 = {
-  // Address helpers
-  normalizeAddress,
-
-  // Nickname functions
+  // Core functions
   checkNicknameAvailability,
-  getUserNickname,
   isNicknameOwnedByUser,
-
-  // Profile encoding
-  encodeProfileCreation,
-
-  // Account functions
-  getAccountInfo,
-  getNonce,
-
-  // UserOperation functions
-  buildUserOp,
+  getSmartAccountInfo,
+  getAccountInfo: getSmartAccountInfo,
+  buildUserOperation,
   getUserOpHash,
+  signUserOperation,
+  encodeProfileCreationCall,
+  createProfile,
+  checkProfileExists,
+  getSmartAccountOwner,
+  sendToBundler,
+  getBundlerReceipt,
+  encodeProfileCreation,
   sendUserOperation,
-  getUserOperationReceipt,
-
-  // Signature functions
-  signUserOpHash,
   addPaymasterSignature,
+  getUserOperationReceipt,
+  estimateUserOperationGas,
+  buildCompleteUserOperation,
 
-  // Main flow
-  createGaslessProfile,
-
-  // Utility functions
+  // Utilities
+  normalizeAddress,
   getProvider: () => sonicProvider,
-  getFactoryAddress: () => NORMALIZED_FACTORY,
-  getEntryPointAddress: () => NORMALIZED_ENTRY_POINT,
-  getPaymasterAddress: () => NORMALIZED_PAYMASTER,
-  getRegistryAddress: () => NORMALIZED_REGISTRY,
-  getChainId: () => CHAIN_ID,
-
-  // Sonic gas constants
-  getSonicGasRequirements: () => ({
-    minBaseFeeGwei: SONIC_MIN_BASE_FEE_GWEI,
-    priorityFeeWei: SONIC_PRIORITY_FEE_WEI,
-    minTotalWei: SONIC_MIN_TOTAL_WEI,
-    minTotalHex: ethers.toBeHex(SONIC_MIN_TOTAL_WEI),
-    description: `Sonic minimum: ${SONIC_MIN_BASE_FEE_GWEI} Gwei base fee + ${SONIC_PRIORITY_FEE_WEI} wei priority fee`
+  getEntryPointAddress: () => ENTRY_POINT,
+  getFactoryAddress: () => FACTORY,
+  getRegistryAddress: () => NICKNAME_REGISTRY,
+  getNetworkInfo: () => ({
+    name: "Sonic Testnet",
+    chainId: CHAIN_ID,
+    rpcUrl: RPC_URL,
+    entryPoint: ENTRY_POINT,
+    factory: FACTORY,
+    registry: NICKNAME_REGISTRY
   })
 };
+
+// Default export for easier imports
+export default sonicERC4337;

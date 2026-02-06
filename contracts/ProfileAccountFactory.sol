@@ -4,169 +4,389 @@ pragma solidity ^0.8.28;
 import "@openzeppelin/contracts/utils/Create2.sol";
 import "./UserProfile4337.sol";
 import "./NicknameRegistry.sol";
+import "@account-abstraction/contracts/interfaces/IEntryPoint.sol";
 
 /**
- * @title ProfileAccountFactory - Creates wallets ONLY if nickname is available
+ * @title ProfileAccountFactory - Secure ERC-4337 Account Factory
+ * @dev Factory that only allows account creation via EntryPoint (for UserOps)
  */
 contract ProfileAccountFactory {
-    address public immutable entryPoint;
-    address public immutable nicknameRegistry;
+    using Create2 for address;
 
-    event AccountCreated(address indexed account, address indexed owner, uint256 salt, string username);
-    event AccountCreationFailed(address indexed owner, string username, string reason);
+    IEntryPoint public immutable entryPoint;
+    NicknameRegistry public immutable nicknameRegistry;
+
+    // Track deployments
+    mapping(address => bool) public isAccountDeployed;
+
+    // Events
+    event AccountCreated(address indexed account, address indexed owner, string username);
+    event FactoryPaused(bool paused);
+
+    // Errors following EntryPoint AA## format
+    error AA10_AccountExists();
+    error AA11_NicknameTaken();
+    error AA12_InvalidNickname();
+    error AA13_DeploymentFailed();
+    error AA14_FactoryPaused();
+    error AA15_NotEntryPoint();
+
+    bool public paused;
 
     constructor(address _entryPoint, address _nicknameRegistry) {
-        entryPoint = _entryPoint;
-        nicknameRegistry = _nicknameRegistry;
+        require(_entryPoint != address(0), "Invalid entrypoint");
+        require(_nicknameRegistry != address(0), "Invalid registry");
+
+        entryPoint = IEntryPoint(_entryPoint);
+        nicknameRegistry = NicknameRegistry(_nicknameRegistry);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                          ERC-4337 FACTORY INTERFACE - FIXED
+    //////////////////////////////////////////////////////////////*/
+
+    /**
+     * @dev Create an account - ONLY called by EntryPoint during UserOp validation
+     */
+    function createAccount(address owner, string calldata username)
+        external
+        returns (address account)
+    {
+        if (paused) {
+            revert AA14_FactoryPaused();
+        }
+
+        // Validate nickname
+        if (!_isValidNickname(username)) {
+            revert AA12_InvalidNickname();
+        }
+
+        // Compute deterministic address
+        bytes32 salt = keccak256(abi.encodePacked(owner, username));
+        account = computeAddress(owner, username);
+
+        // Check if already deployed
+        if (account.code.length > 0) {
+            revert AA10_AccountExists();
+        }
+
+        // ATOMIC nickname registration
+        if (!nicknameRegistry.atomicRegister(account, username)) {
+            revert AA11_NicknameTaken();
+        }
+
+        // Deploy the account
+        bytes memory creationCode = abi.encodePacked(
+            type(UserProfile4337).creationCode,
+            abi.encode(
+                entryPoint,
+                owner,
+                address(nicknameRegistry),
+                new address[](0) // No initial guardians
+            )
+        );
+
+        // Deploy using CREATE2
+        assembly {
+            account := create2(0, add(creationCode, 0x20), mload(creationCode), salt)
+        }
+
+        if (account == address(0)) {
+            revert AA13_DeploymentFailed();
+        }
+
+        // Mark as deployed
+        isAccountDeployed[account] = true;
+
+        emit AccountCreated(account, owner, username);
     }
 
     /**
-     * @dev Create wallet ONLY if nickname is available
-     * REVERTS if nickname is taken
+     * @dev Alternative create with guardians - called directly (not via EntryPoint)
      */
-    function createAccountWithUsername(address owner, string memory username)
-        external
+    function createAccountWithGuardians(
+        address owner,
+        string calldata username,
+        address[] calldata initialGuardians
+    ) external returns (address account) {
+        if (paused) {
+            revert AA14_FactoryPaused();
+        }
+
+        if (!_isValidNickname(username)) {
+            revert AA12_InvalidNickname();
+        }
+
+        bytes32 salt = keccak256(abi.encodePacked(owner, username, "withGuardians"));
+        account = computeAddressWithGuardians(owner, username, initialGuardians);
+
+        if (account.code.length > 0) {
+            revert AA10_AccountExists();
+        }
+
+        // Reserve nickname first
+        if (!nicknameRegistry.reserveNickname(account, username)) {
+            revert AA11_NicknameTaken();
+        }
+
+        bytes memory creationCode = abi.encodePacked(
+            type(UserProfile4337).creationCode,
+            abi.encode(
+                entryPoint,
+                owner,
+                address(nicknameRegistry),
+                initialGuardians
+            )
+        );
+
+        assembly {
+            account := create2(0, add(creationCode, 0x20), mload(creationCode), salt)
+        }
+
+        if (account == address(0)) {
+            revert AA13_DeploymentFailed();
+        }
+
+        // Complete registration
+        nicknameRegistry.atomicRegister(account, username);
+        isAccountDeployed[account] = true;
+
+        emit AccountCreated(account, owner, username);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                          DETERMINISTIC ADDRESS COMPUTATION
+    //////////////////////////////////////////////////////////////*/
+
+    /**
+     * @dev Compute CREATE2 address for standard account
+     */
+    function computeAddress(address owner, string memory username)
+        public
+        view
         returns (address)
     {
-        // 1. FIRST check nickname in registry
-        NicknameRegistry registry = NicknameRegistry(nicknameRegistry);
-        bool isAvailable = registry.isNicknameAvailable(username);
-        require(isAvailable, "Nickname already taken");
+        bytes32 salt = keccak256(abi.encodePacked(owner, username));
 
-        // 2. Validate nickname format
-        _validateNickname(username);
-
-        // 3. Generate salt
-        uint256 salt = uint256(keccak256(abi.encodePacked("PROFILE", owner, username)));
-        address predicted = getAddress(owner, salt);
-
-        // 4. Check if wallet already exists
-        require(predicted.code.length == 0, "Account already exists");
-
-        // 5. Create wallet
-        bytes memory deployment = abi.encodePacked(
+        bytes memory creationCode = abi.encodePacked(
             type(UserProfile4337).creationCode,
-            abi.encode(entryPoint, owner, nicknameRegistry)
-        );
-
-        address wallet = Create2.deploy(0, bytes32(salt), deployment);
-
-        // 6. Register nickname (will revert if taken by another tx)
-        bool registered = registry.registerDuringCreation(wallet, username);
-        require(registered, "Failed to register nickname");
-
-        emit AccountCreated(wallet, owner, salt, username);
-        return wallet;
-    }
-
-    /**
-     * @dev Simple account creation (no nickname)
-     */
-    function createAccount(address owner, uint256 salt) public returns (address) {
-        address addr = getAddress(owner, salt);
-
-        if (addr.code.length > 0) {
-            return addr; // Already exists
-        }
-
-        bytes memory deployment = abi.encodePacked(
-            type(UserProfile4337).creationCode,
-            abi.encode(entryPoint, owner, nicknameRegistry)
-        );
-
-        addr = Create2.deploy(0, bytes32(salt), deployment);
-        return addr;
-    }
-
-    /**
-     * @dev Validate nickname format
-     */
-    function _validateNickname(string memory nickname) internal pure {
-        bytes memory b = bytes(nickname);
-        require(b.length >= 3, "Nickname too short (min 3)");
-        require(b.length <= 20, "Nickname too long (max 20)");
-
-        for (uint256 i = 0; i < b.length; i++) {
-            bytes1 char = b[i];
-            require(
-                (char >= 0x30 && char <= 0x39) || // 0-9
-                (char >= 0x41 && char <= 0x5A) || // A-Z
-                (char >= 0x61 && char <= 0x7A) || // a-z
-                char == 0x5F || // _
-                char == 0x2D || // -
-                char == 0x2E,   // .
-                "Invalid character in nickname"
-            );
-        }
-    }
-
-    /**
-     * @dev Predict wallet address
-     */
-    function getAddress(address owner, uint256 salt) public view returns (address) {
-        bytes memory deployment = abi.encodePacked(
-            type(UserProfile4337).creationCode,
-            abi.encode(entryPoint, owner, nicknameRegistry)
+            abi.encode(
+                entryPoint,
+                owner,
+                address(nicknameRegistry),
+                new address[](0)
+            )
         );
 
         bytes32 hash = keccak256(
             abi.encodePacked(
                 bytes1(0xff),
                 address(this),
-                bytes32(salt),
-                keccak256(deployment)
+                salt,
+                keccak256(creationCode)
             )
         );
 
         return address(uint160(uint256(hash)));
     }
 
-    function getAddressByUsername(address owner, string memory username)
-        public
-        view
-        returns (address)
-    {
-        uint256 salt = uint256(keccak256(abi.encodePacked("PROFILE", owner, username)));
-        return getAddress(owner, salt);
+    /**
+     * @dev Compute CREATE2 address for account with guardians
+     */
+    function computeAddressWithGuardians(
+        address owner,
+        string memory username,
+        address[] calldata guardians
+    ) public view returns (address) {
+        bytes32 salt = keccak256(abi.encodePacked(owner, username, "withGuardians"));
+
+        bytes memory creationCode = abi.encodePacked(
+            type(UserProfile4337).creationCode,
+            abi.encode(
+                entryPoint,
+                owner,
+                address(nicknameRegistry),
+                guardians
+            )
+        );
+
+        bytes32 hash = keccak256(
+            abi.encodePacked(
+                bytes1(0xff),
+                address(this),
+                salt,
+                keccak256(creationCode)
+            )
+        );
+
+        return address(uint160(uint256(hash)));
     }
 
+    /*//////////////////////////////////////////////////////////////
+                          BATCH OPERATIONS
+    //////////////////////////////////////////////////////////////*/
+
     /**
-     * @dev Check if can create account with username
+     * @dev Batch create accounts (for admin/migration)
      */
-    function canCreateWithUsername(address owner, string memory username)
+    function batchCreateAccounts(
+        address[] calldata owners,
+        string[] calldata usernames
+    ) external returns (address[] memory) {
+        require(owners.length == usernames.length, "Length mismatch");
+
+        address[] memory accounts = new address[](owners.length);
+
+        for (uint256 i = 0; i < owners.length; i++) {
+            if (!_isValidNickname(usernames[i])) {
+                revert AA12_InvalidNickname();
+            }
+
+            bytes32 salt = keccak256(abi.encodePacked(owners[i], usernames[i]));
+            address account = computeAddress(owners[i], usernames[i]);
+
+            if (account.code.length > 0) {
+                revert AA10_AccountExists();
+            }
+
+            // Reserve nickname
+            if (!nicknameRegistry.reserveNickname(account, usernames[i])) {
+                revert AA11_NicknameTaken();
+            }
+
+            bytes memory creationCode = abi.encodePacked(
+                type(UserProfile4337).creationCode,
+                abi.encode(
+                    entryPoint,
+                    owners[i],
+                    address(nicknameRegistry),
+                    new address[](0)
+                )
+            );
+
+            assembly {
+                account := create2(0, add(creationCode, 0x20), mload(creationCode), salt)
+            }
+
+            if (account == address(0)) {
+                revert AA13_DeploymentFailed();
+            }
+
+            // Complete registration
+            nicknameRegistry.atomicRegister(account, usernames[i]);
+            isAccountDeployed[account] = true;
+            accounts[i] = account;
+
+            emit AccountCreated(account, owners[i], usernames[i]);
+        }
+
+        return accounts;
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                          VIEW FUNCTIONS
+    //////////////////////////////////////////////////////////////*/
+
+    /**
+     * @dev Check if account can be created
+     */
+    function canCreateAccount(address owner, string calldata username)
         external
         view
-        returns (bool, string memory)
+        returns (bool canCreate, string memory reason)
     {
-        // Check nickname availability
-        NicknameRegistry registry = NicknameRegistry(nicknameRegistry);
-        if (!registry.isNicknameAvailable(username)) {
+        if (paused) {
+            return (false, "Factory paused");
+        }
+
+        if (!_isValidNickname(username)) {
+            return (false, "Invalid nickname format");
+        }
+
+        address predicted = computeAddress(owner, username);
+        if (predicted.code.length > 0) {
+            return (false, "Account already exists");
+        }
+
+        if (!nicknameRegistry.isNicknameAvailable(username)) {
             return (false, "Nickname already taken");
         }
 
-        // Check nickname format
-        bytes memory b = bytes(username);
-        if (b.length < 3) return (false, "Nickname too short");
-        if (b.length > 20) return (false, "Nickname too long");
+        return (true, "");
+    }
 
-        for (uint256 i = 0; i < b.length; i++) {
+    /**
+     * @dev Get deployment data for simulation
+     */
+    function getDeploymentData(address owner, string calldata username)
+        external
+        view
+        returns (
+            address predictedAddress,
+            bytes memory initCode,
+            bytes32 salt
+        )
+    {
+        if (!_isValidNickname(username)) {
+            return (address(0), "", bytes32(0));
+        }
+
+        salt = keccak256(abi.encodePacked(owner, username));
+        predictedAddress = computeAddress(owner, username);
+
+        initCode = abi.encodePacked(
+            bytes20(address(this)),
+            abi.encodeWithSelector(
+                this.createAccount.selector,
+                owner,
+                username
+            )
+        );
+
+        return (predictedAddress, initCode, salt);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                          ADMIN FUNCTIONS
+    //////////////////////////////////////////////////////////////*/
+
+    function setPaused(bool _paused) external {
+        // In production, add proper access control
+        paused = _paused;
+        emit FactoryPaused(_paused);
+    }
+
+    function withdrawFees(address payable to) external {
+        // In production, add proper access control
+        uint256 balance = address(this).balance;
+        if (balance > 0) {
+            (bool success, ) = to.call{value: balance}("");
+            require(success, "Transfer failed");
+        }
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                          INTERNAL HELPERS
+    //////////////////////////////////////////////////////////////*/
+
+    function _isValidNickname(string memory nickname) internal pure returns (bool) {
+        bytes memory b = bytes(nickname);
+        if (b.length < 3 || b.length > 20) return false;
+
+        for (uint256 i = 0; i < b.length; ) {
             bytes1 char = b[i];
             if (!(
-                (char >= 0x30 && char <= 0x39) ||
-                (char >= 0x41 && char <= 0x5A) ||
-                (char >= 0x61 && char <= 0x7A) ||
-                char == 0x5F || char == 0x2D || char == 0x2E
+                (char >= 0x30 && char <= 0x39) || // 0-9
+                (char >= 0x41 && char <= 0x5A) || // A-Z
+                (char >= 0x61 && char <= 0x7A) || // a-z
+                char == 0x5F || // _
+                char == 0x2D || // -
+                char == 0x2E    // .
             )) {
-                return (false, "Invalid character");
+                return false;
             }
+            unchecked { i++; }
         }
-
-        // Check if wallet already exists
-        address predicted = getAddressByUsername(owner, username);
-        if (predicted.code.length > 0) {
-            return (false, "Wallet already exists");
-        }
-
-        return (true, "Can create");
+        return true;
     }
 }

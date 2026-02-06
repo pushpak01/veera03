@@ -1,18 +1,24 @@
-// pages/api/profile/create-gasless.js - COMPLETE SECURE VERSION
+// pages/api/profile/create-gasless.js - FULL CODE WITH TOP-LEVEL ADDRESSES
 import { ethers } from "ethers";
-import { sonicERC4337 } from "../../../utils/sonic/erc4337";
+import { sonicERC4337, sonicProvider } from "../../../utils/sonic/erc4337";
+import { ENTRY_POINT_ABI, SMART_ACCOUNT_ABI, PAYMASTER_ABI } from "../../../utils/sonic/abi";
 
-const DEPLOYER_PRIVATE_KEY = process.env.DEPLOYER_PRIVATE_KEY;
+// ============ CONFIGURATION ============
+const ENTRY_POINT_ADDRESS = process.env.NEXT_PUBLIC_SONIC_ENTRY_POINT_ADDRESS;
+const FACTORY_ADDRESS = process.env.NEXT_PUBLIC_SONIC_ACCOUNT_FACTORY_ADDRESS;
+const PAYMASTER_ADDRESS = process.env.NEXT_PUBLIC_SONIC_PAYMASTER_ADDRESS;
+const NICKNAME_REGISTRY_ADDRESS = process.env.NEXT_PUBLIC_NICKNAME_REGISTRY_ADDRESS;
+const BUNDLER_URL = process.env.NEXT_PUBLIC_SONIC_BUNDLER_URL || "http://localhost:4337";
+const PAYMASTER_ADMIN_KEY = process.env.PAYMASTER_ADMIN_PRIVATE_KEY;
 
 export default async function handler(req, res) {
-  console.log("\n🚀 Gasless Profile Creation for Sonic v0.8.0 - SECURE");
+  console.log("\n🚀 Gasless Profile Creation with Paymaster");
 
   if (req.method !== "POST") {
     return res.status(405).json({ error: "Method not allowed" });
   }
 
-  // Set longer timeout for gasless operations
-  req.setTimeout(30000);
+  req.setTimeout(60000);
 
   try {
     const { username, password, storjUrl, nickname, bio, profilePictureId } = req.body;
@@ -21,13 +27,9 @@ export default async function handler(req, res) {
       return res.status(400).json({ error: "Missing required fields" });
     }
 
-    console.log("Creating profile with:");
-    console.log("   Username:", username);
-    console.log("   Nickname:", nickname);
+    console.log("Creating profile with nickname:", nickname);
 
     /* ========== STEP 1: VALIDATE INPUTS ========== */
-    console.log("\n1. ✅ Validating inputs...");
-
     if (nickname.length < 3 || nickname.length > 20) {
       return res.status(400).json({
         success: false,
@@ -35,22 +37,17 @@ export default async function handler(req, res) {
       });
     }
 
-    /* ========== STEP 2: CREATE OWNER WALLET SECURELY ========== */
-    console.log("\n2. 🔐 Creating owner wallet securely...");
-
-    // Secure deterministic wallet derivation
+    /* ========== STEP 2: CREATE OWNER WALLET ========== */
+    console.log("\n1. 🔐 Creating owner wallet...");
     const salt = "sonic-video-platform-aa-v1.0";
     const derivationText = `${username}:${password}:${salt}`;
     const ownerPrivateKey = ethers.keccak256(ethers.toUtf8Bytes(derivationText));
-
-    const ownerWallet = new ethers.Wallet(ownerPrivateKey);
+    const ownerWallet = new ethers.Wallet(ownerPrivateKey, sonicProvider);
     const ownerAddress = sonicERC4337.normalizeAddress(ownerWallet.address);
+    console.log("   Owner:", ownerAddress);
 
-    console.log("   Owner address:", ownerAddress);
-
-    /* ========== STEP 3: CHECK NICKNAME AVAILABILITY ========== */
-    console.log("\n3. 🔍 Checking nickname availability...");
-
+    /* ========== STEP 3: CHECK NICKNAME ========== */
+    console.log("\n2. 🔍 Checking nickname...");
     const nicknameCheck = await sonicERC4337.checkNicknameAvailability(nickname);
     if (!nicknameCheck.available) {
       return res.status(400).json({
@@ -61,15 +58,13 @@ export default async function handler(req, res) {
     console.log("   ✅ Nickname available");
 
     /* ========== STEP 4: GET SMART ACCOUNT INFO ========== */
-    console.log("\n4. 🔍 Getting smart account info...");
-
-    // Use sanitized nickname as username for factory
+    console.log("\n3. 🔍 Getting smart account info...");
     const accountUsername = nickname.toLowerCase().replace(/[^a-z0-9]/g, '');
 
     let accountInfo;
     try {
-      accountInfo = await sonicERC4337.getAccountInfo(ownerAddress, accountUsername);
-      console.log("   Smart account address:", accountInfo.address);
+      accountInfo = await sonicERC4337.getSmartAccountInfo(ownerAddress, accountUsername);
+      console.log("   Smart account:", accountInfo.address);
       console.log("   Needs deployment:", accountInfo.initCode !== "0x");
     } catch (error) {
       console.error("❌ Failed to get account info:", error.message);
@@ -79,33 +74,122 @@ export default async function handler(req, res) {
       });
     }
 
-    /* ========== STEP 5: GET NONCE ========== */
+    /* ========== STEP 5: VALIDATE PAYMASTER CONFIGURATION ========== */
+    console.log("\n4. 💰 Validating paymaster configuration...");
+
+    if (!PAYMASTER_ADDRESS || !ethers.isAddress(PAYMASTER_ADDRESS)) {
+      return res.status(400).json({
+        success: false,
+        error: "Paymaster not configured",
+        suggestion: "Set NEXT_PUBLIC_SONIC_PAYMASTER_ADDRESS in .env"
+      });
+    }
+
+    const entryPointContract = new ethers.Contract(ENTRY_POINT_ADDRESS, ENTRY_POINT_ABI, sonicProvider);
+    const paymasterContract = new ethers.Contract(PAYMASTER_ADDRESS, PAYMASTER_ABI, sonicProvider);
+
+    try {
+      // 1. Check paymaster contract exists
+      const paymasterCode = await sonicProvider.getCode(PAYMASTER_ADDRESS);
+      if (paymasterCode === "0x") {
+        throw new Error("Paymaster contract not deployed at this address");
+      }
+
+      // 2. Check paymaster deposit
+      const paymasterDeposit = await entryPointContract.balanceOf(PAYMASTER_ADDRESS);
+      const minDeposit = ethers.parseEther("0.05");
+
+      console.log("   Paymaster deposit:", ethers.formatEther(paymasterDeposit), "SONIC");
+
+      if (paymasterDeposit < minDeposit) {
+        throw new Error(`Paymaster needs minimum ${ethers.formatEther(minDeposit)} SONIC deposit`);
+      }
+
+      // 3. Check if account is already trusted
+      let isAccountTrusted = false;
+      try {
+        const accountData = await paymasterContract.getAccountInfo(accountInfo.address);
+        isAccountTrusted = accountData.isTrusted;
+        console.log("   Account already trusted:", isAccountTrusted);
+      } catch {
+        console.log("   Account not found in paymaster (new account)");
+      }
+
+      // 4. Check if factory is trusted (for auto-trust)
+      const factoryInInitCode = ethers.dataSlice(accountInfo.initCode, 0, 20);
+      const isFactoryTrusted = await paymasterContract.trustedFactories(factoryInInitCode);
+      console.log("   Factory trusted:", isFactoryTrusted, "Factory:", factoryInInitCode);
+
+      if (!isAccountTrusted && !isFactoryTrusted) {
+        console.log("⚠️ Neither account nor factory are trusted");
+
+        // Try to manually trust if we have admin key
+        if (PAYMASTER_ADMIN_KEY) {
+          console.log("   Attempting to trust account with admin key...");
+          const adminWallet = new ethers.Wallet(PAYMASTER_ADMIN_KEY, sonicProvider);
+          const paymasterWithAdmin = paymasterContract.connect(adminWallet);
+
+          const tx = await paymasterWithAdmin.trustAccount(
+            accountInfo.address,
+            ethers.parseEther("0.1")
+          );
+
+          console.log("   ✅ Trust transaction sent:", tx.hash);
+          await tx.wait();
+          console.log("   ✅ Account trusted in paymaster");
+          isAccountTrusted = true;
+        } else {
+          throw new Error("Account not trusted and no admin key available");
+        }
+      }
+
+      console.log("   ✅ Paymaster validation passed");
+
+    } catch (paymasterError) {
+      console.error("❌ Paymaster validation failed:", paymasterError.message);
+      return res.status(400).json({
+        success: false,
+        error: `Paymaster validation failed: ${paymasterError.message}`,
+        details: {
+          paymaster: PAYMASTER_ADDRESS,
+          action: "1. Deposit SONIC to paymaster\n2. Trust the factory or account"
+        }
+      });
+    }
+
+    /* ========== STEP 6: GET NONCE ========== */
     console.log("\n5. 🔢 Getting nonce...");
 
     let nonce;
     try {
-      nonce = await sonicERC4337.getNonce(accountInfo.address);
+      nonce = await entryPointContract.getNonce(accountInfo.address, 0);
       console.log("   Nonce:", nonce.toString());
     } catch (error) {
-      console.error("❌ Failed to get nonce:", error);
-      return res.status(500).json({
-        success: false,
-        error: `Failed to get nonce: ${error.message}`
-      });
+      console.log("⚠️ Using default nonce 0 (new account)");
+      nonce = 0n;
     }
 
-    /* ========== STEP 6: BUILD CALL DATA ========== */
+    /* ========== STEP 7: BUILD CALL DATA ========== */
     console.log("\n6. 📝 Building call data...");
 
     let callData;
     try {
-      callData = sonicERC4337.encodeProfileCreation(
+      const accountInterface = new ethers.Interface(SMART_ACCOUNT_ABI);
+
+      const setProfileCall = accountInterface.encodeFunctionData("setProfile", [
         nickname,
         bio || "",
         storjUrl || "",
         profilePictureId || 1
-      );
-      console.log("   Call data length:", (callData.length - 2) / 2, "bytes");
+      ]);
+
+      callData = accountInterface.encodeFunctionData("execute", [
+        accountInfo.address,
+        0n,
+        setProfileCall
+      ]);
+
+      console.log("   Call data built:", (callData.length - 2) / 2, "bytes");
     } catch (error) {
       console.error("❌ Failed to encode call data:", error);
       return res.status(500).json({
@@ -114,18 +198,19 @@ export default async function handler(req, res) {
       });
     }
 
-    /* ========== STEP 7: BUILD USEROPERATION ========== */
+    /* ========== STEP 8: BUILD USEROPERATION ========== */
     console.log("\n7. 🏗️ Building UserOperation...");
 
     let userOp;
     try {
-      userOp = await sonicERC4337.buildUserOp({
+      userOp = await sonicERC4337.buildUserOperation({
         sender: accountInfo.address,
         initCode: accountInfo.initCode,
         callData: callData,
-        nonce: nonce
+        nonce: nonce,
+        paymaster: PAYMASTER_ADDRESS
       });
-      console.log('✅ UserOperation built successfully');
+      console.log('✅ UserOperation built');
     } catch (error) {
       console.error("❌ Failed to build UserOperation:", error);
       return res.status(500).json({
@@ -134,9 +219,8 @@ export default async function handler(req, res) {
       });
     }
 
-    /* ========== STEP 8: CALCULATE USEROP HASH ========== */
-    console.log("\n8. 🔢 Calculating UserOp hash...");
-
+    /* ========== STEP 9: GET USEROP HASH ========== */
+    console.log("\n8. 🔢 Getting UserOp hash...");
     let userOpHash;
     try {
       userOpHash = await sonicERC4337.getUserOpHash(userOp);
@@ -149,12 +233,12 @@ export default async function handler(req, res) {
       });
     }
 
-    /* ========== STEP 9: ADD USER ECDSA SIGNATURE ========== */
-    console.log("\n9. ✍️ Adding user ECDSA signature...");
+    /* ========== STEP 10: ADD USER SIGNATURE ========== */
+    console.log("\n9. ✍️ Adding user signature...");
 
     try {
-      const userSignature = await sonicERC4337.signUserOpHash(userOpHash, ownerWallet);
-      userOp.signature = userSignature;
+      const signedUserOp = await sonicERC4337.signUserOperation(userOp, ownerWallet);
+      userOp = signedUserOp;
       console.log("   ✅ User signature added");
     } catch (error) {
       console.error("❌ Failed to add user signature:", error);
@@ -164,133 +248,84 @@ export default async function handler(req, res) {
       });
     }
 
-    /* ========== STEP 10: ADD PAYMASTER SIGNATURE ========== */
-    console.log("\n10. 💰 Adding paymaster signature...");
-
-    if (!DEPLOYER_PRIVATE_KEY) {
-      console.error("❌ Paymaster signing key not configured");
-      return res.status(500).json({
-        success: false,
-        error: "Paymaster configuration missing"
-      });
-    }
-
-    const paymasterWallet = new ethers.Wallet(DEPLOYER_PRIVATE_KEY);
-    let userOpWithPaymaster;
-
-    try {
-      userOpWithPaymaster = await sonicERC4337.addPaymasterSignature(
-        userOp,
-        userOpHash,
-        paymasterWallet
-      );
-      console.log("   ✅ Paymaster signature added");
-    } catch (error) {
-      console.error("❌ Failed to add paymaster signature:", error);
-      return res.status(500).json({
-        success: false,
-        error: `Failed to add paymaster signature: ${error.message}`
-      });
-    }
-
     /* ========== STEP 11: SEND TO BUNDLER ========== */
-    console.log("\n11. 📤 Sending to bundler...");
+    console.log("\n10. 📤 Sending to bundler...");
+    console.log("   Using bundler:", BUNDLER_URL);
 
-    let userOpHashResponse;
     try {
-      userOpHashResponse = await sonicERC4337.sendUserOperation(userOpWithPaymaster);
-      console.log("   ✅ UserOperation submitted to bundler");
-    } catch (error) {
-      console.error("❌ Failed to send UserOperation:", error);
+      const response = await fetch(`${BUNDLER_URL}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "eth_sendUserOperation",
+          params: [userOp, ENTRY_POINT_ADDRESS]
+        })
+      });
+
+      const result = await response.json();
+      console.log("   Bundler response:", result);
+
+      if (result.error) {
+        const errorCode = result.error.data?.entryPointErrorCode || "Unknown";
+        throw new Error(`AA${errorCode}: ${result.error.message}`);
+      }
+
+      const userOpHashResponse = result.result;
+      console.log("✅ UserOperation sent to bundler:", userOpHashResponse);
+
+      /* ========== STEP 12: BUILD RESPONSE ========== */
+      const responseData = {
+        success: true,
+        userOpHash: userOpHashResponse,
+        smartAccount: accountInfo.address,
+        nickname: nickname,
+        owner: ownerAddress,
+        paymaster: PAYMASTER_ADDRESS,
+        needsDeployment: accountInfo.initCode !== "0x",
+        timestamp: new Date().toISOString(),
+        chainId: await sonicProvider.getNetwork().then(n => n.chainId),
+        message: "Profile creation submitted with paymaster sponsorship",
+        bundler: BUNDLER_URL
+      };
+
+      console.log("\n✅ Process completed!");
+      console.log("   Smart Account:", responseData.smartAccount);
+      console.log("   Paymaster:", responseData.paymaster);
+      console.log("   Status: Submitted to bundler");
+
+      return res.status(200).json(responseData);
+
+    } catch (bundlerError) {
+      console.error("❌ Bundler failed:", bundlerError.message);
+
+      // Check for paymaster errors
+      if (bundlerError.message.includes("AA33") || bundlerError.message.includes("paymaster")) {
+        return res.status(400).json({
+          success: false,
+          error: `Paymaster rejected: ${bundlerError.message}`,
+          suggestion: "1. Ensure account is trusted\n2. Check paymaster deposit\n3. Verify factory trust",
+          details: {
+            paymaster: PAYMASTER_ADDRESS,
+            account: accountInfo.address,
+            factory: FACTORY_ADDRESS
+          }
+        });
+      }
+
       return res.status(500).json({
         success: false,
-        error: `Failed to send UserOperation: ${error.message}`,
-        details: error.data || {}
+        error: `Bundler failed: ${bundlerError.message}`,
+        details: process.env.NODE_ENV === 'development' ? {
+          error: bundlerError.message,
+          userOpHash: userOpHash
+        } : undefined
       });
     }
-
-    /* ========== STEP 12: WAIT FOR RECEIPT ========== */
-    console.log("\n12. ⏳ Waiting for transaction confirmation...");
-
-    let receipt = null;
-    let attempts = 0;
-    const maxAttempts = 30; // Wait up to 30 seconds
-
-    while (!receipt && attempts < maxAttempts) {
-      try {
-        receipt = await sonicERC4337.getUserOperationReceipt(userOpHashResponse);
-        if (!receipt) {
-          await new Promise(resolve => setTimeout(resolve, 1000)); // Wait 1 second
-          attempts++;
-          if (attempts % 5 === 0) {
-            console.log(`   Still waiting... (${attempts}s)`);
-          }
-        }
-      } catch (error) {
-        // Continue waiting
-        await new Promise(resolve => setTimeout(resolve, 1000));
-        attempts++;
-      }
-    }
-
-    /* ========== STEP 13: BUILD RESPONSE ========== */
-    console.log("\n13. 📦 Building response...");
-
-    const response = {
-      success: true,
-      userOpHash: userOpHashResponse,
-      smartAccount: accountInfo.address,
-      nickname: nickname,
-      owner: ownerAddress,
-      needsDeployment: accountInfo.initCode !== "0x",
-      timestamp: new Date().toISOString(),
-      chainId: sonicERC4337.getChainId(),
-      gasInfo: {
-        maxFeePerGas: ethers.formatUnits(
-          ethers.dataSlice(userOp.gasFees, 16),
-          'gwei'
-        ) + " gwei",
-        maxPriorityFeePerGas: ethers.formatUnits(
-          ethers.dataSlice(userOp.gasFees, 0, 16),
-          'wei'
-        ) + " wei"
-      }
-    };
-
-    if (receipt) {
-      response.transactionHash = receipt.receipt?.transactionHash;
-      response.blockNumber = receipt.receipt?.blockNumber;
-      response.success = receipt.success || false;
-      response.actualGasCost = receipt.actualGasCost;
-      response.actualGasUsed = receipt.actualGasUsed;
-
-      if (receipt.success) {
-        response.message = "Profile created successfully with gas sponsorship!";
-      } else {
-        response.message = "Profile creation failed";
-        response.success = false;
-      }
-
-      if (receipt.receipt?.transactionHash) {
-        response.explorerUrl = `https://testnet.sonicscan.org/tx/${receipt.receipt.transactionHash}`;
-      }
-    } else {
-      response.message = "UserOperation submitted but not yet confirmed. Check back in 30 seconds.";
-      response.pending = true;
-    }
-
-    console.log("\n🎉 Profile creation process completed!");
-    console.log("   Smart Account:", response.smartAccount);
-    console.log("   Status:", response.success ? "Success" : "Failed");
-
-    if (response.transactionHash) {
-      console.log("   Transaction:", response.transactionHash);
-    }
-
-    return res.status(200).json(response);
 
   } catch (error) {
-    console.error("\n❌ Unhandled error in gasless creation:", error);
+    console.error("\n❌ Unhandled error:", error);
     return res.status(500).json({
       success: false,
       error: error.message,

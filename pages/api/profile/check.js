@@ -1,27 +1,6 @@
-// pages/api/profile/check.js - UPDATED FOR NEW CONTRACTS
+// pages/api/profile/check.js - UPDATED
 import { ethers } from "ethers";
 import { sonicERC4337 } from "../../../utils/sonic/erc4337";
-
-// Get addresses from environment
-const FACTORY_ADDRESS = process.env.NEXT_PUBLIC_SONIC_ACCOUNT_FACTORY_ADDRESS;
-const REGISTRY_ADDRESS = process.env.NEXT_PUBLIC_NICKNAME_REGISTRY_ADDRESS;
-const RPC_URL = process.env.NEXT_PUBLIC_SONIC_CHAIN_RPC || "https://rpc.testnet.soniclabs.com";
-
-// Provider
-const provider = new ethers.JsonRpcProvider(RPC_URL);
-
-// Nickname Registry ABI
-const REGISTRY_ABI = [
-  "function getAddressNickname(address wallet) view returns (string memory)",
-  "function hasNickname(address wallet) view returns (bool)"
-];
-
-// Smart Account ABI (UserProfile4337)
-const SMART_ACCOUNT_ABI = [
-  "function owner() view returns (address)",
-  "function profile() view returns (tuple(string nickname, string bio, string storjUrl, uint256 pictureId, uint256 updatedAt))",
-  "function hasProfile() view returns (bool)"
-];
 
 export default async function handler(req, res) {
   try {
@@ -31,107 +10,72 @@ export default async function handler(req, res) {
 
     const { walletAddress, username } = req.body;
 
-    if (!walletAddress || walletAddress.length !== 42) {
-      return res.status(400).json({ error: "Valid walletAddress required (42 chars)" });
+    if (!walletAddress || !ethers.isAddress(walletAddress)) {
+      return res.status(400).json({ error: "Valid wallet address required" });
     }
 
     console.log("🔍 Checking profile for:", walletAddress);
 
-    // Normalize address
     const normalizedAddress = sonicERC4337.normalizeAddress(walletAddress);
-
     let profileData = {
       exists: false,
       smartAccountExists: false,
-      hasNickname: false,
       nickname: "",
       bio: "",
       storjUrl: "",
       pictureId: 0,
-      updatedAt: 0
+      updatedAt: 0,
+      owner: normalizedAddress
     };
 
-    /* ------------------------------------------------------------------
-       1) CHECK NICKNAME FROM REGISTRY
-    ------------------------------------------------------------------ */
-    if (REGISTRY_ADDRESS) {
-      try {
-        const registry = new ethers.Contract(REGISTRY_ADDRESS, REGISTRY_ABI, provider);
-
-        // Check if address has nickname
-        const hasNickname = await registry.hasNickname(normalizedAddress);
-        profileData.hasNickname = hasNickname;
-
-        if (hasNickname) {
-          const nickname = await registry.getAddressNickname(normalizedAddress);
-          profileData.nickname = nickname;
-        }
-      } catch (error) {
-        console.log("⚠️ Could not check nickname registry:", error.message);
-      }
-    }
-
-    /* ------------------------------------------------------------------
-       2) CHECK SMART ACCOUNT EXISTENCE
-    ------------------------------------------------------------------ */
+    // If username provided, get predicted account
     let smartAccountAddress = normalizedAddress;
 
-    // If username provided, get predicted smart account address
-    if (username && FACTORY_ADDRESS) {
+    if (username) {
       try {
-        const factoryABI = [
-          "function getAddressByUsername(address owner, string memory username) view returns (address)"
-        ];
-        const factory = new ethers.Contract(FACTORY_ADDRESS, factoryABI, provider);
-        smartAccountAddress = await factory.getAddressByUsername(normalizedAddress, username);
-        console.log(`   Predicted smart account: ${smartAccountAddress}`);
+        const accountInfo = await sonicERC4337.getSmartAccountInfo(normalizedAddress, username);
+        smartAccountAddress = accountInfo.address;
+        profileData.smartAccountExists = accountInfo.exists;
       } catch (error) {
         console.log("⚠️ Could not predict smart account:", error.message);
       }
     }
 
     // Check if smart account exists
-    const smartAccountCode = await provider.getCode(smartAccountAddress);
-    profileData.smartAccountExists = smartAccountCode !== '0x';
+    const code = await sonicERC4337.getProvider().getCode(smartAccountAddress);
+    profileData.smartAccountExists = code !== '0x';
 
-    /* ------------------------------------------------------------------
-       3) GET PROFILE DATA FROM SMART ACCOUNT
-    ------------------------------------------------------------------ */
+    // Get profile data if account exists
     if (profileData.smartAccountExists) {
-      try {
-        const smartAccount = new ethers.Contract(smartAccountAddress, SMART_ACCOUNT_ABI, provider);
+      const profileCheck = await sonicERC4337.checkProfileExists(smartAccountAddress);
 
-        // Check if has profile
-        const hasProfile = await smartAccount.hasProfile();
-        profileData.exists = hasProfile;
-
-        if (hasProfile) {
-          // Get full profile
-          const rawProfile = await smartAccount.profile();
-
-          profileData = {
-            ...profileData,
-            exists: true,
-            nickname: rawProfile.nickname || profileData.nickname,
-            bio: rawProfile.bio || "",
-            storjUrl: rawProfile.storjUrl || "",
-            pictureId: Number(rawProfile.pictureId) || 0,
-            updatedAt: Number(rawProfile.updatedAt) || 0
-          };
-        }
-      } catch (error) {
-        console.log("⚠️ Could not read smart account profile:", error.message);
+      if (profileCheck.exists && profileCheck.profile) {
+        profileData = {
+          ...profileData,
+          exists: true,
+          nickname: profileCheck.profile.nickname,
+          bio: profileCheck.profile.bio,
+          storjUrl: profileCheck.profile.storjUrl,
+          pictureId: profileCheck.profile.pictureId,
+          updatedAt: profileCheck.profile.updatedAt,
+          owner: profileCheck.owner || normalizedAddress
+        };
       }
     }
 
-    /* ------------------------------------------------------------------
-       4) RETURN RESPONSE
-    ------------------------------------------------------------------ */
-    console.log("✅ Profile check complete:", {
-      exists: profileData.exists,
-      hasNickname: profileData.hasNickname,
-      smartAccountExists: profileData.smartAccountExists
-    });
+    // Check nickname registry if no profile found
+    if (!profileData.exists && username) {
+      try {
+        const registry = sonicERC4337.getRegistryContract();
+        const nicknameData = await registry.getNicknameData(username);
+
+        if (nicknameData.owner === smartAccountAddress) {
+          profileData.nickname = username;
+        }
+      } catch (error) {
+        console.log("⚠️ Could not check nickname registry:", error.message);
+      }
+    }
 
     return res.status(200).json({
       success: true,
@@ -144,9 +88,9 @@ export default async function handler(req, res) {
         updatedAt: profileData.updatedAt
       } : null,
       walletAddress: normalizedAddress,
-      smartAccountAddress: smartAccountAddress,
-      hasNickname: profileData.hasNickname,
+      smartAccountAddress,
       smartAccountExists: profileData.smartAccountExists,
+      owner: profileData.owner,
       timestamp: new Date().toISOString()
     });
 

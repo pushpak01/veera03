@@ -2,137 +2,230 @@
 pragma solidity ^0.8.28;
 
 /**
- * @title NicknameRegistry - Atomic nickname registration
+ * @title NicknameRegistry
+ * @dev ERC-4337 optimized nickname registry with atomic operations
  */
 contract NicknameRegistry {
-    // Storage
-    mapping(string => address) public nicknameToOwner;
-    mapping(address => string) private _ownerToNickname;
+    // ============ CONSTANTS ============
+    uint256 public constant RESERVATION_DURATION = 1 hours;
+    uint256 public constant MAX_NICKNAME_LENGTH = 32;
+    uint256 public constant MIN_NICKNAME_LENGTH = 3;
 
-    // Factory management
-    address public factory;
+    // ============ STORAGE ============
+    // Nickname => owner address
+    mapping(string => address) private _nicknameToOwner;
 
-    // Events
-    event NicknameRegistered(string indexed nickname, address indexed owner);
-    event NicknameUpdated(string indexed oldNickname, string indexed newNickname, address owner);
-    event FactoryUpdated(address indexed oldFactory, address indexed newFactory);
+    // Temporary reservations
+    struct Reservation {
+        address owner;
+        uint256 expiresAt;
+    }
+    mapping(string => Reservation) private _reservations;
 
-    // Modifiers
-    modifier onlyFactory() {
-        require(msg.sender == factory, "Only factory");
-        _;
+    // Authorized factories
+    mapping(address => bool) public authorizedFactories;
+
+    // ============ EVENTS ============
+    event NicknameRegistered(address indexed owner, string nickname);
+    event NicknameReserved(address indexed owner, string nickname, uint256 expiresAt);
+    event NicknameReleased(string nickname);
+    event FactoryAuthorized(address factory);
+    event FactoryRevoked(address factory);
+
+    // ============ ERRORS ============
+    error InvalidNickname();
+    error NicknameTaken();
+    error NotAuthorized();
+    error ReservationExpired();
+    error ReservationActive();
+
+    // ============ CONSTRUCTOR ============
+    constructor() {
+        authorizedFactories[msg.sender] = true; // Deployer is initial factory
     }
 
-    modifier onlyNicknameOwner(string memory nickname) {
-        require(nicknameToOwner[nickname] == msg.sender, "Not nickname owner");
-        _;
-    }
-
-    constructor(address factory_) {
-        factory = factory_;
-    }
-
-    // ============ REGISTRATION FUNCTIONS ============
+    /*//////////////////////////////////////////////////////////////
+                      ERC-4337 FACTORY FUNCTIONS
+    //////////////////////////////////////////////////////////////*/
 
     /**
-     * @dev Register nickname during wallet creation (factory only)
-     * @return success Returns true if registration successful
+     * @dev Atomic nickname registration - called by factory during UserOp validation
      */
-    function registerDuringCreation(address wallet, string memory nickname)
-        external
-        onlyFactory
-        returns (bool)
-    {
-        return _registerNickname(wallet, nickname);
-    }
-
-    /**
-     * @dev Update nickname for existing wallet
-     */
-    function updateNickname(address wallet, string memory newNickname)
-        external
-        returns (bool)
-    {
-        require(msg.sender == wallet, "Only wallet itself");
-        return _registerNickname(wallet, newNickname);
-    }
-
-    /**
-     * @dev Internal: Register/update nickname
-     */
-    function _registerNickname(address wallet, string memory nickname)
-        internal
-        returns (bool)
-    {
-        // Validate nickname
-        require(_isValidNickname(nickname), "Invalid nickname");
-
-        // Check availability
-        address currentOwner = nicknameToOwner[nickname];
-        require(currentOwner == address(0) || currentOwner == wallet, "Nickname taken");
-
-        // Get old nickname
-        string memory oldNickname = _ownerToNickname[wallet];
-
-        // Update mappings
-        if (bytes(oldNickname).length > 0) {
-            delete nicknameToOwner[oldNickname];
+    function atomicRegister(
+        address owner,
+        string calldata nickname
+    ) external returns (bool) {
+        if (!authorizedFactories[msg.sender]) {
+            revert NotAuthorized();
         }
 
-        nicknameToOwner[nickname] = wallet;
-        _ownerToNickname[wallet] = nickname;
-
-        // Emit events
-        if (bytes(oldNickname).length > 0) {
-            emit NicknameUpdated(oldNickname, nickname, wallet);
-        } else {
-            emit NicknameRegistered(nickname, wallet);
+        if (!_isValidNickname(nickname)) {
+            revert InvalidNickname();
         }
 
+        // Check if already registered
+        if (_nicknameToOwner[nickname] != address(0)) {
+            // Check if it's our temporary reservation
+            Reservation memory reservation = _reservations[nickname];
+            if (reservation.owner == owner && reservation.expiresAt > block.timestamp) {
+                // Convert reservation to permanent registration
+                delete _reservations[nickname];
+                _nicknameToOwner[nickname] = owner;
+                emit NicknameRegistered(owner, nickname);
+                return true;
+            }
+            return false;
+        }
+
+        // Check if reserved by someone else
+        Reservation memory existingReservation = _reservations[nickname];
+        if (existingReservation.expiresAt > block.timestamp && existingReservation.owner != owner) {
+            return false;
+        }
+
+        // Register new nickname
+        _nicknameToOwner[nickname] = owner;
+
+        // Clear any reservation
+        delete _reservations[nickname];
+
+        emit NicknameRegistered(owner, nickname);
         return true;
     }
 
-    // ============ VIEW FUNCTIONS ============
+    /**
+     * @dev Reserve nickname before account deployment
+     */
+    function reserveNickname(
+        address owner,
+        string calldata nickname
+    ) external returns (bool) {
+        if (!authorizedFactories[msg.sender]) {
+            revert NotAuthorized();
+        }
+
+        if (!_isValidNickname(nickname)) {
+            revert InvalidNickname();
+        }
+
+        // Check if already registered
+        if (_nicknameToOwner[nickname] != address(0)) {
+            return false;
+        }
+
+        // Check if already reserved (and not expired)
+        Reservation memory existing = _reservations[nickname];
+        if (existing.expiresAt > block.timestamp) {
+            return false;
+        }
+
+        // Create reservation
+        _reservations[nickname] = Reservation({
+            owner: owner,
+            expiresAt: block.timestamp + RESERVATION_DURATION
+        });
+
+        emit NicknameReserved(owner, nickname, block.timestamp + RESERVATION_DURATION);
+        return true;
+    }
 
     /**
-     * @dev Check if nickname is available
+     * @dev Check nickname availability
      */
-    function isNicknameAvailable(string memory nickname) external view returns (bool) {
-        return nicknameToOwner[nickname] == address(0);
+    function isNicknameAvailable(string calldata nickname)
+        external
+        view
+        returns (bool)
+    {
+        if (_nicknameToOwner[nickname] != address(0)) {
+            return false;
+        }
+
+        Reservation memory reservation = _reservations[nickname];
+        return reservation.expiresAt <= block.timestamp;
     }
 
     /**
      * @dev Get owner of nickname
      */
-    function getNicknameOwner(string memory nickname) external view returns (address) {
-        return nicknameToOwner[nickname];
+    function getNicknameOwner(string calldata nickname)
+        external
+        view
+        returns (address)
+    {
+        address owner = _nicknameToOwner[nickname];
+        if (owner != address(0)) {
+            return owner;
+        }
+
+        // Check active reservation
+        Reservation memory reservation = _reservations[nickname];
+        if (reservation.expiresAt > block.timestamp) {
+            return reservation.owner;
+        }
+
+        return address(0);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                      ADMIN FUNCTIONS
+    //////////////////////////////////////////////////////////////*/
+
+    /**
+     * @dev Authorize a factory contract
+     */
+    function authorizeFactory(address factory) external {
+        require(authorizedFactories[msg.sender], "Not authorized");
+        require(factory != address(0), "Invalid factory");
+        authorizedFactories[factory] = true;
+        emit FactoryAuthorized(factory);
     }
 
     /**
-     * @dev Get nickname of address
+     * @dev Revoke factory authorization
      */
-    function getAddressNickname(address wallet) external view returns (string memory) {
-        return _ownerToNickname[wallet];
+    function revokeFactory(address factory) external {
+        require(authorizedFactories[msg.sender], "Not authorized");
+        authorizedFactories[factory] = false;
+        emit FactoryRevoked(factory);
     }
 
     /**
-     * @dev Check if address owns nickname
+     * @dev Clean up expired reservations
      */
-    function hasNickname(address wallet) external view returns (bool) {
-        return bytes(_ownerToNickname[wallet]).length > 0;
+    function cleanExpiredReservations(string[] calldata nicknames) external {
+        for (uint256 i = 0; i < nicknames.length; i++) {
+            Reservation memory reservation = _reservations[nicknames[i]];
+            if (reservation.expiresAt > 0 && reservation.expiresAt <= block.timestamp) {
+                delete _reservations[nicknames[i]];
+            }
+        }
     }
 
-    // ============ VALIDATION ============
+    /*//////////////////////////////////////////////////////////////
+                      INTERNAL FUNCTIONS
+    //////////////////////////////////////////////////////////////*/
 
-    /**
-     * @dev Validate nickname format
-     */
+    function _isAvailable(string memory nickname) internal view returns (bool) {
+        if (_nicknameToOwner[nickname] != address(0)) {
+            return false;
+        }
+
+        Reservation memory reservation = _reservations[nickname];
+        return reservation.expiresAt <= block.timestamp;
+    }
+
     function _isValidNickname(string memory nickname) internal pure returns (bool) {
         bytes memory b = bytes(nickname);
-        if (b.length < 3 || b.length > 20) return false;
+        uint256 len = b.length;
 
-        for (uint256 i = 0; i < b.length; i++) {
+        if (len < MIN_NICKNAME_LENGTH || len > MAX_NICKNAME_LENGTH) {
+            return false;
+        }
+
+        for (uint256 i = 0; i < len; ) {
             bytes1 char = b[i];
+
             if (!(
                 (char >= 0x30 && char <= 0x39) || // 0-9
                 (char >= 0x41 && char <= 0x5A) || // A-Z
@@ -143,36 +236,54 @@ contract NicknameRegistry {
             )) {
                 return false;
             }
+            unchecked { i++; }
         }
+
         return true;
     }
 
-    /**
-     * @dev Public validation function
-     */
-    function isValidNickname(string memory nickname) external pure returns (bool) {
-        return _isValidNickname(nickname);
-    }
-
-    // ============ ADMIN FUNCTIONS ============
+    /*//////////////////////////////////////////////////////////////
+                      VIEW FUNCTIONS
+    //////////////////////////////////////////////////////////////*/
 
     /**
-     * @dev Update factory address
+     * @dev Get all data for a nickname
      */
-    function updateFactory(address newFactory) external onlyFactory {
-        require(newFactory != address(0), "Invalid factory");
-        emit FactoryUpdated(factory, newFactory);
-        factory = newFactory;
-    }
+    function getNicknameData(string calldata nickname)
+        external
+        view
+        returns (
+            address owner,
+            bool isReserved,
+            uint256 reservedUntil,
+            address reservedBy
+        )
+    {
+        owner = _nicknameToOwner[nickname];
 
-    /**
-     * @dev Emergency free nickname (factory only)
-     */
-    function emergencyFreeNickname(string memory nickname) external onlyFactory {
-        address owner = nicknameToOwner[nickname];
-        if (owner != address(0)) {
-            delete nicknameToOwner[nickname];
-            delete _ownerToNickname[owner];
+        if (owner == address(0)) {
+            Reservation memory reservation = _reservations[nickname];
+            if (reservation.expiresAt > block.timestamp) {
+                return (
+                    address(0),
+                    true,
+                    reservation.expiresAt,
+                    reservation.owner
+                );
+            }
         }
+
+        return (owner, false, 0, address(0));
+    }
+
+    /**
+     * @dev Validate nickname format
+     */
+    function validateNickname(string calldata nickname)
+        external
+        pure
+        returns (bool)
+    {
+        return _isValidNickname(nickname);
     }
 }

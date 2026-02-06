@@ -1,5 +1,4 @@
 // context/SonicWalletContext.js
-
 import { createContext, useContext, useState, useEffect } from "react";
 import { sonicAuth } from "../utils/sonic/auth-client";
 import { sonicERC4337 } from "../utils/sonic/erc4337";
