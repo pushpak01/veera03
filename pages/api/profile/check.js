@@ -1,6 +1,7 @@
 // pages/api/profile/check.js - UPDATED
 import { ethers } from "ethers";
 import { sonicERC4337 } from "../../../utils/sonic/erc4337";
+import { SMART_ACCOUNT_ABI } from "../../../utils/sonic/abi.js";
 
 export default async function handler(req, res) {
   try {
@@ -49,16 +50,26 @@ export default async function handler(req, res) {
     if (profileData.smartAccountExists) {
       const profileCheck = await sonicERC4337.checkProfileExists(smartAccountAddress);
 
-      if (profileCheck.exists && profileCheck.profile) {
+      if (profileCheck.exists) { // ✅ JUST check .exists
+        // ✅ FETCH PROFILE DATA DIRECTLY:
+        const account = new ethers.Contract(
+          smartAccountAddress,
+          SMART_ACCOUNT_ABI, // Import this!
+          sonicERC4337.getProvider()
+        );
+
+        const profile = await account.profile(); // ✅ Direct contract call
+        const owner = await account.owner();     // ✅ Get owner
+
         profileData = {
           ...profileData,
           exists: true,
-          nickname: profileCheck.profile.nickname,
-          bio: profileCheck.profile.bio,
-          storjUrl: profileCheck.profile.storjUrl,
-          pictureId: profileCheck.profile.pictureId,
-          updatedAt: profileCheck.profile.updatedAt,
-          owner: profileCheck.owner || normalizedAddress
+          nickname: profile.nickname,
+          bio: profile.bio,
+          storjUrl: profile.storjUrl,
+          pictureId: profile.pictureId,
+          updatedAt: Number(profile.updatedAt),
+          owner: owner
         };
       }
     }
